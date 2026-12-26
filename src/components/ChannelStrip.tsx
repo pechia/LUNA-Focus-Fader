@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { BackgroundMode, Language, SessionItemDto } from "../types/audio";
 import {
   clampVolumePercent,
@@ -47,6 +47,10 @@ export const ChannelStrip: React.FC<ChannelStripProps> = React.memo(function Cha
   const dragHoldUntilRef = useRef(0);
   const [dragging, setDragging] = useState(false);
   const [dragPercent, setDragPercent] = useState<number | null>(null);
+  const [editingVolume, setEditingVolume] = useState(false);
+  const [volumeDraft, setVolumeDraft] = useState("");
+  const volumeInputRef = useRef<HTMLInputElement>(null);
+  const editStartedAtRef = useRef(0);
   const lastSentRef = useRef<number>(-1);
 
   const effectivePercent =
@@ -167,6 +171,49 @@ export const ChannelStrip: React.FC<ChannelStripProps> = React.memo(function Cha
     [onDelaySecondsChange, session.exeName],
   );
 
+  useEffect(() => {
+    if (!editingVolume) return;
+    const focusAndSelect = () => {
+      const el = volumeInputRef.current;
+      if (el) {
+        el.focus();
+        el.select();
+      }
+    };
+    focusAndSelect();
+    const timer = window.setTimeout(focusAndSelect, 60);
+    return () => window.clearTimeout(timer);
+  }, [editingVolume]);
+
+  const startVolumeEdit = useCallback(() => {
+    editStartedAtRef.current = Date.now();
+    setVolumeDraft(String(visualPercent));
+    setEditingVolume(true);
+  }, [visualPercent]);
+
+  const commitVolumeEdit = useCallback(() => {
+    setEditingVolume(false);
+    const cleaned = volumeDraft.replace(/[^0-9]/g, "");
+    if (cleaned.length === 0) return;
+    const parsed = clampVolumePercent(Number(cleaned));
+    if (session.muted && parsed > 0) {
+      onMuteToggle(session.id, false);
+    }
+    onVolumeChange(session.id, parsed);
+  }, [onMuteToggle, onVolumeChange, session.id, session.muted, volumeDraft]);
+
+  const handleVolumeBlur = useCallback(() => {
+    // Ignore transient blur while Win32 WS_EX_NOACTIVATE is transitioning to focusable.
+    if (Date.now() - editStartedAtRef.current < 180) {
+      return;
+    }
+    commitVolumeEdit();
+  }, [commitVolumeEdit]);
+
+  const cancelVolumeEdit = useCallback(() => {
+    setEditingVolume(false);
+  }, []);
+
   const initialChar = (session.displayName || session.exeName || "?").charAt(0);
 
   return (
@@ -258,15 +305,47 @@ export const ChannelStrip: React.FC<ChannelStripProps> = React.memo(function Cha
         </div>
       </div>
 
-      {/* Fixed-width live volume percentage readout + live mute button */}
+      {/* Fixed-width live volume percentage readout (click to type 0-100%) + live mute button */}
       <div className="readout-mute-row">
-        <span
-          className={`volume-readout is-visible ${dragging ? "is-dragging" : ""} ${
-            session.muted ? "is-muted" : ""
-          }`}
-        >
-          {`${visualPercent}%`}
-        </span>
+        {editingVolume ? (
+          <input
+            ref={volumeInputRef}
+            type="text"
+            inputMode="numeric"
+            maxLength={3}
+            className="volume-readout volume-readout-input is-visible"
+            value={volumeDraft}
+            aria-label={t.volumeInputAria(session.displayName)}
+            onChange={(e) => {
+              const digits = e.target.value.replace(/[^0-9]/g, "").slice(0, 3);
+              setVolumeDraft(digits);
+            }}
+            onBlur={handleVolumeBlur}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                e.stopPropagation();
+                commitVolumeEdit();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                cancelVolumeEdit();
+              }
+            }}
+          />
+        ) : (
+          <button
+            type="button"
+            className={`volume-readout is-visible ${dragging ? "is-dragging" : ""} ${
+              session.muted ? "is-muted" : ""
+            }`}
+            title={t.volumeInputTitle}
+            aria-label={t.volumeInputAria(session.displayName)}
+            onClick={startVolumeEdit}
+          >
+            {`${visualPercent}%`}
+          </button>
+        )}
         <button
           type="button"
           className={`mute-toggle-btn ${session.muted ? "is-muted" : ""}`}

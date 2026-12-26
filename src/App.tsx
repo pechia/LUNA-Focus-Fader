@@ -133,6 +133,7 @@ export const App: React.FC = () => {
 
     const isTextEditable = (target: EventTarget | null): boolean => {
       if (!(target instanceof HTMLElement)) return false;
+      if (target.closest(".volume-readout")) return true;
       if (target.isContentEditable) return true;
       if (target instanceof HTMLTextAreaElement) return !target.disabled && !target.readOnly;
       if (target instanceof HTMLInputElement) {

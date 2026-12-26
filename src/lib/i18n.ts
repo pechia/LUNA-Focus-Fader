@@ -20,6 +20,8 @@ export interface UiStrings {
 
   // ChannelStrip
   volumeAria: (appName: string) => string;
+  volumeInputTitle: string;
+  volumeInputAria: (appName: string) => string;
   muteTitle: string;
   unmuteTitle: string;
   muteAria: (appName: string) => string;
@@ -93,6 +95,8 @@ const JA_STRINGS: UiStrings = {
   settingsAria: "設定を開く",
 
   volumeAria: (appName) => `${appName} の音量`,
+  volumeInputTitle: "クリックで音量（0〜100%）を直接入力",
+  volumeInputAria: (appName) => `${appName} の音量を数値入力`,
   muteTitle: "ミュート",
   unmuteTitle: "ミュート解除",
   muteAria: (appName) => `${appName} をミュート`,
@@ -162,6 +166,8 @@ const EN_STRINGS: UiStrings = {
   settingsAria: "Open settings",
 
   volumeAria: (appName) => `${appName} volume`,
+  volumeInputTitle: "Click to type volume (0–100%)",
+  volumeInputAria: (appName) => `Type ${appName} volume percentage`,
   muteTitle: "Mute",
   unmuteTitle: "Unmute",
   muteAria: (appName) => `Mute ${appName}`,

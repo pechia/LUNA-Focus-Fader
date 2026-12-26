@@ -16,7 +16,7 @@
 
 - **アプリ別フェーダー & リアルタイム VU メーター**
   - 再生中・起動中のアプリの音声セッションを自動で一覧表示（システム音は除外）
-  - アプリアイコン表示、縦フェーダー操作、ミュート切替、リアルタイムのレベルメーター
+  - アプリアイコン表示、縦フェーダー操作、音量％の常時表示＆クリック直接数値入力、ミュート切替、リアルタイムのレベルメーター
   - パネル操作時に前面アプリからフォーカスを奪わない設計のため、ゲームを前面にしたまま音量調整が可能
 - **既定出力デバイスの切替 & マスター音量操作**
   - パネル下部の `OUT` バーから Windows の既定出力デバイス切替・マスター音量調整・マスターミュートが可能
@@ -97,7 +97,7 @@ Ideal for gaming, streaming, or multitasking when you want background apps to sm
 
 - **Per-App Faders & Real-Time VU Meters**
   - Automatically lists active application audio sessions (excluding Windows System Sounds)
-  - App icons, vertical faders, per-app mute buttons, and real-time level meters
+  - App icons, vertical faders, always-visible volume percentage with click-to-type numeric input, per-app mute buttons, and real-time level meters
   - Non-activating panel design (`WS_EX_NOACTIVATE`) so adjusting sliders never steals focus from a foreground game
 - **Default Output Device Switcher & Master Volume**
   - Switch the Windows default playback device, adjust master volume, and toggle master mute directly from the `OUT` footer bar

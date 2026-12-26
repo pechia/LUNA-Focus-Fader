@@ -704,6 +704,7 @@ button:focus-visible,
 .volume-readout {
   width: 52px;
   height: 26px;
+  padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -716,9 +717,24 @@ button:focus-visible,
   color: var(--text-secondary);
   text-align: center;
   opacity: 1;
-  pointer-events: none;
+  cursor: text;
   transition: color var(--dur-fast) var(--ease-luna),
-    border-color var(--dur-fast) var(--ease-luna);
+    border-color var(--dur-fast) var(--ease-luna),
+    background-color var(--dur-fast) var(--ease-luna);
+}
+
+.volume-readout:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.volume-readout-input {
+  outline: none;
+  color: var(--text-primary);
+  border-color: var(--accent-85);
+  background: var(--bg-surface);
+  user-select: text;
+  font-family: inherit;
 }
 
 .volume-readout.is-dragging {
