@@ -15,7 +15,6 @@ https://github.com/user-attachments/assets/a349cc58-59d2-4c5c-af6c-3d0920dca16f
 ---
 
 <a id="日本語"></a>
-## 日本語
 
 **LUNA Focus Fader** は、Windows 向けの軽量なアプリ別オーディオミキサーです。  
 開いているアプリごとの音量・ミュートを一覧で手早く操作でき、**アプリが裏（非アクティブ）に回ったときだけ自動で音量を下げる（DUCK）／ミュートする（MUTE）**ことができます。
@@ -100,7 +99,6 @@ https://github.com/user-attachments/assets/a349cc58-59d2-4c5c-af6c-3d0920dca16f
 ---
 
 <a id="english"></a>
-## English
 
 **LUNA Focus Fader** is a lightweight per-app audio mixer for Windows.  
 It lets you control volume and mute per running application from a compact tray drawer, and **automatically ducks or mutes selected apps whenever they move to the background**.
