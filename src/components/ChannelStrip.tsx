@@ -2,7 +2,6 @@ import React, { useCallback, useRef, useState } from "react";
 import type { BackgroundMode, Language, SessionItemDto } from "../types/audio";
 import {
   clampVolumePercent,
-  formatChannelReadout,
   pointerYToPercent,
   scalePeakToVu,
 } from "../lib/format";
@@ -259,15 +258,14 @@ export const ChannelStrip: React.FC<ChannelStripProps> = React.memo(function Cha
         </div>
       </div>
 
-      {/* Fixed-width volume readout (visible only while dragging) + live mute button */}
+      {/* Fixed-width live volume percentage readout + live mute button */}
       <div className="readout-mute-row">
         <span
-          className={`volume-readout ${dragging ? "is-visible" : ""} ${
+          className={`volume-readout is-visible ${dragging ? "is-dragging" : ""} ${
             session.muted ? "is-muted" : ""
           }`}
-          aria-hidden={!dragging}
         >
-          {formatChannelReadout(effectivePercent, session.muted)}
+          {`${visualPercent}%`}
         </span>
         <button
           type="button"

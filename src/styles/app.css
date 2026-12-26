@@ -713,24 +713,22 @@ button:focus-visible,
   font-size: 12px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
-  color: var(--text-primary);
+  color: var(--text-secondary);
   text-align: center;
-  opacity: 0;
+  opacity: 1;
   pointer-events: none;
-  transition: opacity 140ms var(--ease-luna),
-    color var(--dur-fast) var(--ease-luna),
+  transition: color var(--dur-fast) var(--ease-luna),
     border-color var(--dur-fast) var(--ease-luna);
 }
 
-.volume-readout.is-visible {
-  opacity: 1;
+.volume-readout.is-dragging {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
 }
 
 .volume-readout.is-muted {
   color: var(--danger);
   border-color: rgba(201, 107, 116, 0.35);
-  font-size: 10px;
-  letter-spacing: 0.06em;
 }
 
 .mute-toggle-btn {
