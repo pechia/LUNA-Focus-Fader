@@ -53,7 +53,7 @@ https://github.com/user-attachments/assets/a349cc58-59d2-4c5c-af6c-3d0920dca16f
 ### 動作環境
 
 - Windows 10 / Windows 11（64-bit）
-- WebView2 Runtime（Windows 11 には標準搭載）
+- Microsoft Edge WebView2 Runtime（Windows 11 には標準搭載。インストーラー版は未導入時に自動取得）
 
 ### 入手方法
 
@@ -61,8 +61,7 @@ https://github.com/user-attachments/assets/a349cc58-59d2-4c5c-af6c-3d0920dca16f
 
 - **インストーラー版（おすすめ）**：`LUNA-Focus-Fader-v1.0.0-windows-x64-setup.exe`
   - 管理者権限不要（ユーザー単位でインストール）
-  - スタートメニューの `LUNA` フォルダにショートカットを作成
-  - 「設定 → アプリ」からアンインストール可能
+  - スタートメニューの `LUNA` フォルダにアプリとアンインストーラーのショートカットを作成
 - **ポータブル版**：`LUNA-Focus-Fader-v1.0.0-windows-x64-portable.zip`
   - 解凍して `focus-fader\LUNA Focus Fader.exe` を実行するだけで利用可能
 
@@ -79,9 +78,9 @@ https://github.com/user-attachments/assets/a349cc58-59d2-4c5c-af6c-3d0920dca16f
 
 ### アンインストール
 
-- **インストーラー版**：「Windows の設定 → アプリ → インストールされているアプリ」から **LUNA Focus Fader** をアンインストールしてください。
-  - ユーザーの設定ファイル（`%APPDATA%\jp.pechia.luna.focus-fader\config.json`）は再インストール時の引き継ぎのため残ります。完全に削除したい場合はこのフォルダを手動で削除してください。
-- **ポータブル版**：解凍した `focus-fader` フォルダを削除してください（設定ファイルも不要な場合は上記 `%APPDATA%\jp.pechia.luna.focus-fader` を削除してください）。
+- **インストーラー版**：スタートメニューの `LUNA` フォルダにある **Uninstall LUNA Focus Fader**（アンインストーラー）を実行してください。
+  - アンインストーラー画面の「**アプリケーションデータを削除する**」にチェックを入れると、設定ファイルもあわせて削除されます。チェックを入れずにアンインストールすると設定ファイルは残り、再インストール時に引き継がれます。
+- **ポータブル版**：解凍した `focus-fader` フォルダを削除してください。
 
 ### 免責事項
 
@@ -137,7 +136,7 @@ Ideal for gaming, streaming, or multitasking when you want background apps to sm
 ### System Requirements
 
 - Windows 10 / Windows 11 (64-bit)
-- Microsoft Edge WebView2 Runtime (pre-installed on Windows 11)
+- Microsoft Edge WebView2 Runtime (pre-installed on Windows 11; downloaded automatically by the installer if missing)
 
 ### Download
 
@@ -145,8 +144,7 @@ Download the latest release from [GitHub Releases](https://github.com/pechia/LUN
 
 - **Installer (Recommended):** `LUNA-Focus-Fader-v1.0.0-windows-x64-setup.exe`
   - Per-user installation (no administrator privileges required)
-  - Creates a Start Menu shortcut inside the `LUNA` folder
-  - Can be uninstalled from **Settings → Apps**
+  - Creates app and uninstaller shortcuts inside the Start Menu `LUNA` folder
 - **Portable:** `LUNA-Focus-Fader-v1.0.0-windows-x64-portable.zip`
   - Extract and run `focus-fader\LUNA Focus Fader.exe`
 
@@ -163,9 +161,9 @@ Download the latest release from [GitHub Releases](https://github.com/pechia/LUN
 
 ### Uninstall
 
-- **Installer:** Uninstall **LUNA Focus Fader** from **Windows Settings → Apps → Installed apps**.
-  - Your configuration file (`%APPDATA%\jp.pechia.luna.focus-fader\config.json`) is preserved by default; delete that folder manually if you want a complete wipe.
-- **Portable:** Delete the extracted `focus-fader` folder (and optionally `%APPDATA%\jp.pechia.luna.focus-fader`).
+- **Installer:** Run **Uninstall LUNA Focus Fader** from the `LUNA` folder in the Start Menu.
+  - Checking **"Delete the application data"** in the uninstaller also removes your settings. Leaving it unchecked preserves your settings so they carry over if you reinstall later.
+- **Portable:** Delete the extracted `focus-fader` folder.
 
 ### Disclaimer
 

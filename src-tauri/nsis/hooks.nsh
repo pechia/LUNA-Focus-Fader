@@ -11,6 +11,7 @@
     CreateDirectory "$SMPROGRAMS\LUNA"
     CreateShortcut "$SMPROGRAMS\LUNA\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
     !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\LUNA\${PRODUCTNAME}.lnk"
+    CreateShortcut "$SMPROGRAMS\LUNA\Uninstall ${PRODUCTNAME}.lnk" "$INSTDIR\uninstall.exe"
   ${EndIf}
 !macroend
 
@@ -21,7 +22,12 @@
     ${If} $ShortcutTargetMatches = 1
       !insertmacro UnpinShortcut "$SMPROGRAMS\LUNA\${PRODUCTNAME}.lnk"
       Delete "$SMPROGRAMS\LUNA\${PRODUCTNAME}.lnk"
-      RMDir "$SMPROGRAMS\LUNA"
     ${EndIf}
+    !insertmacro IsShortcutTarget "$SMPROGRAMS\LUNA\Uninstall ${PRODUCTNAME}.lnk" "$INSTDIR\uninstall.exe"
+    Pop $ShortcutTargetMatches
+    ${If} $ShortcutTargetMatches = 1
+      Delete "$SMPROGRAMS\LUNA\Uninstall ${PRODUCTNAME}.lnk"
+    ${EndIf}
+    RMDir "$SMPROGRAMS\LUNA"
   ${EndIf}
 !macroend
