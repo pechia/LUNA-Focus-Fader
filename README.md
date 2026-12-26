@@ -26,13 +26,13 @@ https://github.com/user-attachments/assets/a349cc58-59d2-4c5c-af6c-3d0920dca16f
 - **アプリ別フェーダー & リアルタイム VU メーター**
   - 再生中・起動中のアプリの音声セッションを自動で一覧表示（システム音は除外）
   - アプリアイコン表示、縦フェーダー操作、ミュート切替、リアルタイムのレベルメーター
-  - 各チャンネルの現在の音量が％で常時表示され、％をクリックすると数値を直接入力して音量を変更可能（DUCK／MUTE 中も実音量を表示）
+  - 各チャンネルの現在の音量が `%` で常時表示され、数値をクリックすると直接入力して音量を変更可能（DUCK／MUTE 中も実音量を表示）
   - パネル操作時に前面アプリからフォーカスを奪わない設計のため、ゲームを前面にしたまま音量調整が可能
 - **既定出力デバイスの切替 & マスター音量操作**
   - パネル下部の `OUT` バーから Windows の既定出力デバイス切替・マスター音量調整・マスターミュートが可能
 - **アプリごとのフォーカス連動（LINK / DUCK / MUTE）**
   - 新規アプリの初期状態は `LINK = OFF`（オンにしたアプリだけが自動連動の対象）
-  - 背景時の動作は `DUCK`（5%刻みで目標音量を指定）または `MUTE` の 2 種類
+  - 裏に回ったときの動作は `DUCK`（5% 刻みで目標音量を指定）または `MUTE` の 2 種類
   - DUCK・MUTE・前面復帰の復元すべてに約 0.5 秒（500ms）の滑らかなフェードを適用（一瞬のウィンドウ切替による誤反応を防ぐ内部 180ms 待機付き）
 - **アプリ別の Delay（待機時間）**
   - モード選択メニュー内の `Delay` から、裏に回ってから適用されるまでの待機時間（秒）をアプリごとに設定可能
@@ -72,7 +72,7 @@ https://github.com/user-attachments/assets/a349cc58-59d2-4c5c-af6c-3d0920dca16f
 
 1. アプリを起動するとシステムトレイに常駐します。トレイアイコンをクリックするとパネルが開きます。
 2. 自動で音量を調整したいアプリの `LINK` ボタンをオンにします。
-3. 下部のモードボタン（`DUCK` / `MUTE`）をクリックし、裏に回ったときの動作・`DUCK TO` の目標音量・必要に応じて `Delay`（ON/OFF・秒数）を設定します。
+3. 下部のモードボタン（`DUCK` / `MUTE`）をクリックし、裏に回ったときの動作・`DUCK TO` の目標音量・必要に応じて `Delay`（ON / OFF・秒数）を設定します。
 4. パネル右上のピンボタンで最前面固定の ON / OFF、歯車ボタンから設定画面（言語・テーマ・ホットキー・Windows 起動時の自動起動）を開けます。
 5. 自動調整を一時的に止めたいときは、ヘッダーの `PAUSED` またはトレイ右クリックメニューから一時停止できます。
 
@@ -110,7 +110,7 @@ Ideal for gaming, streaming, or multitasking when you want background apps to sm
   - Automatically lists active application audio sessions (excluding Windows System Sounds)
   - App icons, vertical faders, per-app mute buttons, and real-time level meters
   - Each channel always displays its current live volume percentage; click the percentage to type an exact value directly (0–100%)
-  - Non-activating panel design (`WS_EX_NOACTIVATE`) so adjusting sliders never steals focus from a foreground game
+  - Non-activating panel design so adjusting sliders never steals focus from a foreground game
 - **Default Output Device Switcher & Master Volume**
   - Switch the Windows default playback device, adjust master volume, and toggle master mute directly from the `OUT` footer bar
 - **Focus-Linked Automation (`LINK` / `DUCK` / `MUTE`)**
