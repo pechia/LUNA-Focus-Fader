@@ -16,7 +16,8 @@
 
 - **アプリ別フェーダー & リアルタイム VU メーター**
   - 再生中・起動中のアプリの音声セッションを自動で一覧表示（システム音は除外）
-  - アプリアイコン表示、縦フェーダー操作、音量％の常時表示＆クリック直接数値入力、ミュート切替、リアルタイムのレベルメーター
+  - アプリアイコン表示、縦フェーダー操作、ミュート切替、リアルタイムのレベルメーター
+  - 各チャンネルの現在の音量が％で常時表示され、％をクリックすると数値を直接入力して音量を変更可能（DUCK／MUTE 中も実音量を表示）
   - パネル操作時に前面アプリからフォーカスを奪わない設計のため、ゲームを前面にしたまま音量調整が可能
 - **既定出力デバイスの切替 & マスター音量操作**
   - パネル下部の `OUT` バーから Windows の既定出力デバイス切替・マスター音量調整・マスターミュートが可能
@@ -26,7 +27,10 @@
   - DUCK・MUTE・前面復帰の復元すべてに約 0.5 秒（500ms）の滑らかなフェードを適用（一瞬のウィンドウ切替による誤反応を防ぐ内部 180ms 待機付き）
 - **アプリ別の Delay（待機時間）**
   - モード選択メニュー内の `Delay` から、裏に回ってから適用されるまでの待機時間（秒）をアプリごとに設定可能
-  - ON / OFF トグル付きで、OFF の間は秒数を保持したまま即時適用に切り替え可能
+  - アプリごとにオン／オフを切り替えられ、オフの間も秒数の設定は保持されたまま即時適用として動作
+- **軽量な常駐**
+  - 起動直後およびパネルを閉じている間は表示用の部品（WebView2）が自動で終了し、常駐メモリは **約 9 MB 以下**（起動直後は約 5〜6 MB）
+  - パネルを閉じている間も Rust 本体の音量連動エンジンはそのまま稼働し、パネルの再表示は **約 0.4 秒**で完了
 - **手動操作を邪魔しない設計**
   - 手動でミュートや音量変更を行ったアプリには自動で干渉せず、ユーザーの操作を優先
   - 異常終了時も次回起動時に自動で音量の復旧を試行
@@ -97,7 +101,8 @@ Ideal for gaming, streaming, or multitasking when you want background apps to sm
 
 - **Per-App Faders & Real-Time VU Meters**
   - Automatically lists active application audio sessions (excluding Windows System Sounds)
-  - App icons, vertical faders, always-visible volume percentage with click-to-type numeric input, per-app mute buttons, and real-time level meters
+  - App icons, vertical faders, per-app mute buttons, and real-time level meters
+  - Each channel always displays its current live volume percentage; click the percentage to type an exact value directly (0–100%)
   - Non-activating panel design (`WS_EX_NOACTIVATE`) so adjusting sliders never steals focus from a foreground game
 - **Default Output Device Switcher & Master Volume**
   - Switch the Windows default playback device, adjust master volume, and toggle master mute directly from the `OUT` footer bar
@@ -107,7 +112,10 @@ Ideal for gaming, streaming, or multitasking when you want background apps to sm
   - Smooth 500ms fade applied consistently to DUCK, MUTE, and foreground restore (with a 180ms internal debounce to ignore accidental flicker switches)
 - **Per-App Delay**
   - Configure a background wait time (in seconds) per app inside the mode menu
-  - Includes an ON/OFF toggle that preserves your configured seconds while switched off
+  - Can be toggled ON/OFF per app, preserving your configured seconds while switched off (applying immediately until turned back on)
+- **Ultra-Lightweight Residency**
+  - While the panel is closed (and right after startup), the UI WebView2 component automatically shuts down, keeping resident memory **under ~9 MB** (~5–6 MB at startup)
+  - The Rust audio automation engine continues running in the background, and reopening the panel takes only **~0.4 seconds**
 - **Non-Intrusive Ownership & Recovery**
   - Respects manual mute and volume adjustments without fighting the user
   - Persists lightweight recovery markers so volume is restored on next launch after an unexpected shutdown
