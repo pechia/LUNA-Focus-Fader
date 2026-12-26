@@ -1,0 +1,1055 @@
+//! Pure focus-linked audio automation engine (no OS dependencies).
+//!
+//! Responsibilities:
+//! - Matches foreground window `(pid, exe_name)` against active audio sessions.
+//! - Processes intermediate foreground transitions (rapid Alt+Tab history).
+//! - Plans ducking, muting, immediate fade-restoration, timed pause (`pause_until`),
+//!   and best-effort crash recovery on startup.
+//! - Enforces the Non-Interference Principle via `OwnedSessionMap`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::config::{AppConfig, BackgroundMode};
+use crate::names::{normalize_exe_name, same_exe_name};
+use crate::ownership::{
+    AppliedEffect, AudioState, ObservationOutcome, OwnedSessionMap, RestoreDecision, SessionKey,
+    VOLUME_TOLERANCE,
+};
+
+/// Foreground process observation from `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Foreground {
+    pub pid: u32,
+    pub exe_name: String,
+}
+
+impl Foreground {
+    pub fn new(pid: u32, exe_name: impl Into<String>) -> Self {
+        Self {
+            pid,
+            exe_name: normalize_exe_name(&exe_name.into()),
+        }
+    }
+
+    /// Matches a live audio session by either PID or normalized executable name.
+    /// Matching by exe name handles multi-process apps (e.g., Chromium/Electron
+    /// or launchers where the window process and audio process have different PIDs).
+    pub fn matches(&self, session_pid: u32, session_exe: &str) -> bool {
+        if self.pid != 0 && self.pid == session_pid {
+            return true;
+        }
+        same_exe_name(&self.exe_name, session_exe)
+    }
+}
+
+/// Snapshot of a live audio session passed into the pure engine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionSnapshot {
+    pub key: SessionKey,
+    pub exe_name: String,
+    pub state: AudioState,
+    pub is_playing: bool,
+}
+
+/// Concrete audio operation planned by the pure engine for the OS audio layer to execute.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlannedAction {
+    /// Apply background ducking to `target_volume` with smooth fade.
+    ApplyDuck {
+        key: SessionKey,
+        exe_name: String,
+        original: AudioState,
+        target_volume: f32,
+        fade: bool,
+        duration_ms: u32,
+    },
+    /// Update an already-owned ducked session to a new `target_volume` (e.g., user adjusted DUCK %).
+    UpdateDuck {
+        key: SessionKey,
+        exe_name: String,
+        target_volume: f32,
+        fade: bool,
+        duration_ms: u32,
+    },
+    /// Apply background mute (preserving volume scalar).
+    ApplyMute {
+        key: SessionKey,
+        exe_name: String,
+        original: AudioState,
+    },
+    /// Restore a session owned by this tool back to its pre-link `(volume, muted)` pair.
+    Restore {
+        key: SessionKey,
+        exe_name: String,
+        target: AudioState,
+        fade: bool,
+        duration_ms: u32,
+    },
+    /// Best-effort startup recovery of a session left modified after a prior crash.
+    CrashRecover {
+        key: SessionKey,
+        exe_name: String,
+        target: AudioState,
+    },
+}
+
+/// Recovery item queued at startup from persisted `managed_active = true` config rules.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingCrashRecovery {
+    pub exe_name: String,
+    pub restore_volume: Option<f32>,
+    pub restore_muted: Option<bool>,
+}
+
+/// Result of a single reconciliation pass.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ReconcilePlan {
+    pub actions: Vec<PlannedAction>,
+    /// True if timed pause (`pause_until_epoch_ms`) expired during this tick.
+    pub auto_resumed: bool,
+    /// Executable names whose `managed_active` recovery marker should be cleared.
+    pub clear_recovery_markers: Vec<String>,
+    /// True if any session had an uncertain identity and had restoration deferred
+    /// (signals the adaptive timer to retry sooner at ~300ms).
+    pub has_deferred_restore: bool,
+    /// True if at least one user override was detected and ownership dropped.
+    pub user_override_detected: bool,
+}
+
+/// Fixed internal activation delay before DUCK/MUTE triggers on background transition
+/// so brief focus flickers never cause unwanted volume dips.
+pub const BACKGROUND_ACTIVATION_DELAY_MS: u64 = 180;
+
+/// Pure automation state machine for LUNA Focus Fader.
+#[derive(Debug, Default, Clone)]
+pub struct FocusFaderEngine {
+    ownership: OwnedSessionMap,
+    crash_recovery_queue: BTreeMap<String, PendingCrashRecovery>,
+    /// Processes recently seen in intermediate foreground transitions (rapid Alt+Tab).
+    last_observed_foregrounds: Vec<Foreground>,
+    /// Epoch-ms timestamp when each linked app entered background (for per-app activation delay).
+    background_since: BTreeMap<String, u64>,
+}
+
+impl FocusFaderEngine {
+    /// Initializes engine and queues startup crash-recovery items for any rule
+    /// marked `managed_active = true` in the persisted configuration.
+    pub fn from_config(config: &AppConfig) -> Self {
+        let mut engine = Self::default();
+        for rule in &config.rules {
+            if rule.managed_active {
+                engine.crash_recovery_queue.insert(
+                    rule.exe_name.clone(),
+                    PendingCrashRecovery {
+                        exe_name: rule.exe_name.clone(),
+                        restore_volume: rule.last_restore_volume,
+                        restore_muted: rule.last_restore_muted,
+                    },
+                );
+            }
+        }
+        engine
+    }
+
+    pub fn ownership(&self) -> &OwnedSessionMap {
+        &self.ownership
+    }
+
+    pub fn ownership_mut(&mut self) -> &mut OwnedSessionMap {
+        &mut self.ownership
+    }
+
+    pub fn pending_crash_recoveries(&self) -> usize {
+        self.crash_recovery_queue.len()
+    }
+
+    /// Returns true if the engine has active managed sessions or pending crash
+    /// recoveries / deferred work that benefit from safety-net polling.
+    pub fn needs_safety_polling(&self, config: &AppConfig) -> bool {
+        !self.ownership.is_empty()
+            || !self.crash_recovery_queue.is_empty()
+            || !self.background_since.is_empty()
+            || config.pause_until_epoch_ms.is_some()
+            || config.rules.iter().any(|r| r.linked && r.mode != BackgroundMode::Off)
+    }
+
+    /// Records intermediate foregrounds observed during rapid Alt+Tab bursts so
+    /// apps briefly brought forward are recognized before settling on the final window.
+    pub fn observe_intermediate_foregrounds(&mut self, intermediates: &[Foreground]) {
+        self.last_observed_foregrounds.clear();
+        for fg in intermediates {
+            if !fg.exe_name.is_empty() || fg.pid != 0 {
+                self.last_observed_foregrounds.push(fg.clone());
+            }
+        }
+    }
+
+    /// Notifies the engine that the user manually changed volume or mute via
+    /// LUNA Focus Fader's own mixer UI. Drops ownership immediately so the new
+    /// manual value becomes the authoritative baseline.
+    pub fn on_manual_ui_adjustment(&mut self, key: &SessionKey) -> bool {
+        self.ownership.release_on_manual_ui_action(key)
+    }
+
+    /// Confirms that a `PlannedAction` succeeded in the OS audio layer with the
+    /// given post-operation live state, updating ownership and config recovery markers.
+    pub fn confirm_action(
+        &mut self,
+        config: &mut AppConfig,
+        action: &PlannedAction,
+        post_state: AudioState,
+    ) -> bool {
+        match action {
+            PlannedAction::ApplyDuck {
+                key,
+                exe_name,
+                original,
+                target_volume,
+                ..
+            } => {
+                let ok = self.ownership.record_confirmed(
+                    key.clone(),
+                    exe_name.clone(),
+                    *original,
+                    AppliedEffect::Duck {
+                        target_volume: *target_volume,
+                    },
+                    post_state,
+                );
+                if ok {
+                    config.set_recovery_marker(
+                        exe_name,
+                        true,
+                        Some(original.volume),
+                        Some(original.muted),
+                    );
+                }
+                ok
+            }
+            PlannedAction::UpdateDuck {
+                key, target_volume, ..
+            } => self
+                .ownership
+                .update_duck_target(key, *target_volume, post_state),
+            PlannedAction::ApplyMute {
+                key,
+                exe_name,
+                original,
+            } => {
+                let ok = self.ownership.record_confirmed(
+                    key.clone(),
+                    exe_name.clone(),
+                    *original,
+                    AppliedEffect::Mute,
+                    post_state,
+                );
+                if ok {
+                    config.set_recovery_marker(
+                        exe_name,
+                        true,
+                        Some(original.volume),
+                        Some(original.muted),
+                    );
+                }
+                ok
+            }
+            PlannedAction::Restore { key, exe_name, .. } => {
+                self.ownership.release(key);
+                if !self.ownership.has_owned_for_exe(exe_name) {
+                    config.set_recovery_marker(exe_name, false, None, None);
+                }
+                true
+            }
+            PlannedAction::CrashRecover { exe_name, .. } => {
+                self.crash_recovery_queue.remove(exe_name);
+                config.set_recovery_marker(exe_name, false, None, None);
+                true
+            }
+        }
+    }
+
+    /// Reconciles live audio sessions against current focus, intermediate focus
+    /// history, rules, pause state, and pending crash recoveries.
+    pub fn reconcile(
+        &mut self,
+        config: &mut AppConfig,
+        now_ms: u64,
+        foreground: Option<&Foreground>,
+        intermediates: &[Foreground],
+        sessions: &[SessionSnapshot],
+    ) -> ReconcilePlan {
+        let mut plan = ReconcilePlan::default();
+
+        // 1. Check timed pause expiration (`pause_until_epoch_ms`).
+        if config.check_pause_expiry(now_ms) {
+            plan.auto_resumed = true;
+        }
+
+        // 2. Record intermediate foregrounds (rapid Alt+Tab).
+        self.observe_intermediate_foregrounds(intermediates);
+
+        // 3. Prune owned sessions whose processes/COM sessions have exited.
+        let live_keys: BTreeSet<&SessionKey> = sessions.iter().map(|s| &s.key).collect();
+        let removed = self.ownership.retain_live_keys(|k| live_keys.contains(k));
+        for dead in removed {
+            if !self.ownership.has_owned_for_exe(&dead.exe_name) {
+                plan.clear_recovery_markers.push(dead.exe_name);
+            }
+        }
+
+        // 4. Process startup crash-recovery queue (best-effort) before normal automation.
+        if !self.crash_recovery_queue.is_empty() {
+            let mut resolved_exes = Vec::new();
+            for (exe, recovery) in &self.crash_recovery_queue {
+                let matching: Vec<&SessionSnapshot> = sessions
+                    .iter()
+                    .filter(|s| same_exe_name(&s.exe_name, exe) && s.key.has_reliable_identity())
+                    .collect();
+
+                if matching.is_empty() {
+                    // Process is no longer running after crash; clear stale marker.
+                    resolved_exes.push(exe.clone());
+                    continue;
+                }
+
+                for sess in matching {
+                    let target_vol = recovery.restore_volume.unwrap_or(sess.state.volume);
+                    let target_muted = recovery.restore_muted.unwrap_or(false);
+                    let needs_vol = (sess.state.volume - target_vol).abs() > VOLUME_TOLERANCE
+                        && sess.state.volume < target_vol;
+                    let needs_unmute = sess.state.muted && !target_muted;
+
+                    if needs_vol || needs_unmute {
+                        plan.actions.push(PlannedAction::CrashRecover {
+                            key: sess.key.clone(),
+                            exe_name: sess.exe_name.clone(),
+                            target: AudioState::new(target_vol, target_muted),
+                        });
+                    }
+                }
+                resolved_exes.push(exe.clone());
+            }
+
+            for exe in resolved_exes {
+                self.crash_recovery_queue.remove(&exe);
+                plan.clear_recovery_markers.push(exe);
+            }
+        }
+
+        // 5. If paused globally, restore every owned session cleanly and do not apply new effects.
+        if config.paused {
+            self.background_since.clear();
+            for sess in sessions {
+                if self.ownership.contains(&sess.key) {
+                    self.plan_restore_for_session(sess, config, &mut plan);
+                }
+            }
+            return plan;
+        }
+
+        // 6. Reconcile each live session against its rule and foreground state.
+        for sess in sessions {
+            let exe = normalize_exe_name(&sess.exe_name);
+            let rule = config.effective_rule(&exe);
+            let is_owned = self.ownership.contains(&sess.key);
+
+            // First, verify existing ownership for user manual intervention.
+            if is_owned {
+                match self.ownership.observe_live(&sess.key, sess.state) {
+                    ObservationOutcome::UserOverrode => {
+                        plan.user_override_detected = true;
+                        if !self.ownership.has_owned_for_exe(&exe) {
+                            plan.clear_recovery_markers.push(exe.clone());
+                        }
+                        // User took manual control — do not touch this session on this tick.
+                        continue;
+                    }
+                    ObservationOutcome::IdentityUncertain => {
+                        plan.has_deferred_restore = true;
+                        continue;
+                    }
+                    ObservationOutcome::Consistent => {}
+                }
+            }
+
+            // LINK = OFF or Mode = OFF: never touch untouched sessions; if previously
+            // owned by us (e.g., user just turned LINK off while ducked), restore it.
+            if !rule.linked || rule.mode == BackgroundMode::Off {
+                self.background_since.remove(&exe);
+                if self.ownership.contains(&sess.key) {
+                    self.plan_restore_for_session(sess, config, &mut plan);
+                }
+                continue;
+            }
+
+            let is_foreground = foreground
+                .map(|fg| fg.matches(sess.key.pid, &exe))
+                .unwrap_or(false);
+
+            if is_foreground {
+                // App gained focus: cancel any pending delay and restore immediately with smooth fade.
+                self.background_since.remove(&exe);
+                if self.ownership.contains(&sess.key) {
+                    self.plan_restore_for_session(sess, config, &mut plan);
+                }
+                continue;
+            }
+
+            // App is in the background and LINK = ON with active mode (DUCK or MUTE).
+            // Note: If the app briefly passed through intermediate foreground history
+            // during a fast Alt+Tab, reset any pending delay timer to start fresh.
+            let was_intermediate = self
+                .last_observed_foregrounds
+                .iter()
+                .any(|fg| fg.matches(sess.key.pid, &exe));
+
+            // Activation delay: always enforce the 180ms internal flicker debounce,
+            // and honor per-app delay_seconds only when delay_enabled is true.
+            if !self.ownership.contains(&sess.key) {
+                if was_intermediate {
+                    self.background_since.insert(exe.clone(), now_ms);
+                }
+                let since = *self.background_since.entry(exe.clone()).or_insert(now_ms);
+                let per_app_ms = if rule.delay_enabled {
+                    (rule.delay_seconds as u64).saturating_mul(1000)
+                } else {
+                    0
+                };
+                let required_ms = BACKGROUND_ACTIVATION_DELAY_MS.max(per_app_ms);
+                if now_ms.saturating_sub(since) < required_ms {
+                    plan.has_deferred_restore = true;
+                    continue;
+                }
+            }
+
+            match rule.mode {
+                BackgroundMode::Duck => {
+                    let target_vol = rule.duck_volume_scalar();
+                    if let Some(owned) = self.ownership.get(&sess.key) {
+                        match owned.effect {
+                            AppliedEffect::Duck { target_volume } => {
+                                if (target_volume - target_vol).abs() > VOLUME_TOLERANCE {
+                                    // User changed duck_percent while app is backgrounded.
+                                    plan.actions.push(PlannedAction::UpdateDuck {
+                                        key: sess.key.clone(),
+                                        exe_name: exe.clone(),
+                                        target_volume: target_vol,
+                                        fade: config.fade_enabled,
+                                        duration_ms: config.fade_duration_ms,
+                                    });
+                                }
+                            }
+                            AppliedEffect::Mute => {
+                                // Mode changed from MUTE -> DUCK while backgrounded:
+                                // transition smoothly to DUCK while preserving original baseline.
+                                let original = owned.original;
+                                let _ = was_intermediate;
+                                plan.actions.push(PlannedAction::ApplyDuck {
+                                    key: sess.key.clone(),
+                                    exe_name: exe.clone(),
+                                    original,
+                                    target_volume: target_vol,
+                                    fade: config.fade_enabled,
+                                    duration_ms: config.fade_duration_ms,
+                                });
+                            }
+                        }
+                    } else if OwnedSessionMap::can_adopt(
+                        &sess.key,
+                        sess.state,
+                        AppliedEffect::Duck {
+                            target_volume: target_vol,
+                        },
+                    ) {
+                        plan.actions.push(PlannedAction::ApplyDuck {
+                            key: sess.key.clone(),
+                            exe_name: exe.clone(),
+                            original: sess.state,
+                            target_volume: target_vol,
+                            fade: config.fade_enabled,
+                            duration_ms: config.fade_duration_ms,
+                        });
+                    }
+                }
+                BackgroundMode::Mute => {
+                    if let Some(owned) = self.ownership.get(&sess.key) {
+                        if matches!(owned.effect, AppliedEffect::Duck { .. }) {
+                            // Mode changed from DUCK -> MUTE while backgrounded:
+                            // preserve original pre-link baseline and apply mute.
+                            let original = owned.original;
+                            plan.actions.push(PlannedAction::ApplyMute {
+                                key: sess.key.clone(),
+                                exe_name: exe.clone(),
+                                original,
+                            });
+                        }
+                    } else if OwnedSessionMap::can_adopt(&sess.key, sess.state, AppliedEffect::Mute) {
+                        plan.actions.push(PlannedAction::ApplyMute {
+                            key: sess.key.clone(),
+                            exe_name: exe.clone(),
+                            original: sess.state,
+                        });
+                    }
+                }
+                BackgroundMode::Off => {}
+            }
+        }
+
+        plan
+    }
+
+    /// Generates a one-shot restoration plan for all owned sessions on clean exit.
+    pub fn plan_shutdown_restore(&mut self, config: &mut AppConfig) -> Vec<PlannedAction> {
+        let owned = self.ownership.drain_all();
+        let mut actions = Vec::with_capacity(owned.len());
+        for entry in owned {
+            config.set_recovery_marker(&entry.exe_name, false, None, None);
+            actions.push(PlannedAction::Restore {
+                key: entry.key,
+                exe_name: entry.exe_name,
+                target: entry.original,
+                fade: false,
+                duration_ms: 0,
+            });
+        }
+        actions
+    }
+
+    fn plan_restore_for_session(
+        &mut self,
+        sess: &SessionSnapshot,
+        config: &AppConfig,
+        plan: &mut ReconcilePlan,
+    ) {
+        match self.ownership.evaluate_restore(&sess.key, sess.state) {
+            RestoreDecision::Restore(target) => {
+                plan.actions.push(PlannedAction::Restore {
+                    key: sess.key.clone(),
+                    exe_name: normalize_exe_name(&sess.exe_name),
+                    target,
+                    fade: config.fade_enabled,
+                    duration_ms: config.fade_duration_ms,
+                });
+            }
+            RestoreDecision::CancelledByUserOverride => {
+                plan.user_override_detected = true;
+                let exe = normalize_exe_name(&sess.exe_name);
+                if !self.ownership.has_owned_for_exe(&exe) {
+                    plan.clear_recovery_markers.push(exe);
+                }
+            }
+            RestoreDecision::DeferredIdentityUncertain => {
+                plan.has_deferred_restore = true;
+            }
+            RestoreDecision::NotOwned => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppRule;
+
+    fn make_session(
+        instance_id: &str,
+        pid: u32,
+        exe: &str,
+        vol: f32,
+        muted: bool,
+    ) -> SessionSnapshot {
+        SessionSnapshot {
+            key: SessionKey::new("dev-default", instance_id, pid),
+            exe_name: exe.to_string(),
+            state: AudioState::new(vol, muted),
+            is_playing: true,
+        }
+    }
+
+    fn apply_plan_to_sessions(
+        engine: &mut FocusFaderEngine,
+        config: &mut AppConfig,
+        plan: &ReconcilePlan,
+        sessions: &mut [SessionSnapshot],
+    ) {
+        for action in &plan.actions {
+            match action {
+                PlannedAction::ApplyDuck {
+                    key, target_volume, ..
+                }
+                | PlannedAction::UpdateDuck {
+                    key, target_volume, ..
+                } => {
+                    if let Some(s) = sessions.iter_mut().find(|s| &s.key == key) {
+                        s.state.volume = *target_volume;
+                        engine.confirm_action(config, action, s.state);
+                    }
+                }
+                PlannedAction::ApplyMute { key, .. } => {
+                    if let Some(s) = sessions.iter_mut().find(|s| &s.key == key) {
+                        s.state.muted = true;
+                        engine.confirm_action(config, action, s.state);
+                    }
+                }
+                PlannedAction::Restore { key, target, .. }
+                | PlannedAction::CrashRecover { key, target, .. } => {
+                    if let Some(s) = sessions.iter_mut().find(|s| &s.key == key) {
+                        s.state = *target;
+                        engine.confirm_action(config, action, s.state);
+                    }
+                }
+            }
+        }
+        for exe in &plan.clear_recovery_markers {
+            config.set_recovery_marker(exe, false, None, None);
+        }
+    }
+
+    /// Simulates background transition followed by the fixed 180ms activation delay.
+    fn reconcile_and_apply_after_delay(
+        engine: &mut FocusFaderEngine,
+        config: &mut AppConfig,
+        now_ms: u64,
+        fg: Option<&Foreground>,
+        sessions: &mut [SessionSnapshot],
+    ) -> ReconcilePlan {
+        let p_start = engine.reconcile(config, now_ms, fg, &[], sessions);
+        apply_plan_to_sessions(engine, config, &p_start, sessions);
+        let p_done = engine.reconcile(
+            config,
+            now_ms + BACKGROUND_ACTIVATION_DELAY_MS,
+            fg,
+            &[],
+            sessions,
+        );
+        apply_plan_to_sessions(engine, config, &p_done, sessions);
+        p_done
+    }
+
+    #[test]
+    fn ff14_and_manosaba_duck_and_mute_restore_on_focus_switch() {
+        let mut config = AppConfig::default();
+
+        let mut ff14 = AppRule::default_for("ffxiv_dx11.exe");
+        ff14.linked = true;
+        ff14.mode = BackgroundMode::Duck;
+        ff14.duck_percent = 20;
+        config.upsert_rule(ff14);
+
+        let mut manosaba = AppRule::default_for("manosaba.exe");
+        manosaba.linked = true;
+        manosaba.mode = BackgroundMode::Mute;
+        config.upsert_rule(manosaba);
+
+        let mut engine = FocusFaderEngine::from_config(&config);
+        let mut sessions = vec![
+            make_session("s-ff14", 1001, "ffxiv_dx11.exe", 0.85, false),
+            make_session("s-mano", 1002, "manosaba.exe", 0.70, false),
+            // New unlinked app: defaults to LINK=OFF -> must never be touched
+            make_session("s-discord", 1003, "discord.exe", 0.90, false),
+        ];
+
+        // Focus is on FF14 -> after 180ms manosaba mutes, FF14 stays 85%, Discord untouched
+        let fg_ff14 = Foreground::new(1001, "ffxiv_dx11.exe");
+        let plan = reconcile_and_apply_after_delay(&mut engine, &mut config, 1000, Some(&fg_ff14), &mut sessions);
+        assert_eq!(plan.actions.len(), 1);
+        assert!(matches!(plan.actions[0], PlannedAction::ApplyMute { .. }));
+        assert!((sessions[0].state.volume - 0.85).abs() < 1e-4);
+        assert!(sessions[1].state.muted);
+        assert!((sessions[2].state.volume - 0.90).abs() < 1e-4);
+
+        // Switch focus to manosaba -> manosaba unmutes immediately, FF14 ducks to 20% after 180ms
+        let fg_mano = Foreground::new(1002, "manosaba.exe");
+        let plan2 = reconcile_and_apply_after_delay(&mut engine, &mut config, 2000, Some(&fg_mano), &mut sessions);
+        assert_eq!(plan2.actions.len(), 1);
+        assert!((sessions[0].state.volume - 0.20).abs() < 1e-4);
+        assert!(!sessions[0].state.muted);
+        assert!(!sessions[1].state.muted);
+        assert!((sessions[1].state.volume - 0.70).abs() < 1e-4);
+        // Recovery marker persisted for ff14, cleared for manosaba
+        assert!(config.find_rule("ffxiv_dx11.exe").unwrap().managed_active);
+        assert!(!config.find_rule("manosaba.exe").unwrap().managed_active);
+
+        // Switch focus back to FF14 -> FF14 immediately restores to 85%, manosaba mutes after 180ms
+        let _ = reconcile_and_apply_after_delay(&mut engine, &mut config, 3000, Some(&fg_ff14), &mut sessions);
+        assert!((sessions[0].state.volume - 0.85).abs() < 1e-4);
+        assert!(!sessions[0].state.muted);
+        assert!(sessions[1].state.muted);
+    }
+
+    #[test]
+    fn manual_mute_and_manual_volume_change_are_never_overwritten() {
+        let mut config = AppConfig::default();
+        let mut ff14 = AppRule::default_for("ffxiv_dx11.exe");
+        ff14.linked = true;
+        ff14.mode = BackgroundMode::Duck;
+        ff14.duck_percent = 20;
+        config.upsert_rule(ff14);
+
+        let mut browser = AppRule::default_for("chrome.exe");
+        browser.linked = true;
+        browser.mode = BackgroundMode::Mute;
+        config.upsert_rule(browser);
+
+        let mut engine = FocusFaderEngine::from_config(&config);
+        let mut sessions = vec![
+            make_session("s-ff14", 1001, "ffxiv_dx11.exe", 0.80, false),
+            // User manually muted Chrome beforehand!
+            make_session("s-chrome", 1002, "chrome.exe", 0.60, true),
+        ];
+
+        // Focus moves to Notepad -> after 180ms FF14 ducks to 20%, Chrome must NOT be adopted
+        let fg_other = Foreground::new(9999, "notepad.exe");
+        let _ = reconcile_and_apply_after_delay(&mut engine, &mut config, 1000, Some(&fg_other), &mut sessions);
+        assert!((sessions[0].state.volume - 0.20).abs() < 1e-4);
+        assert!(sessions[1].state.muted);
+        assert!(!engine.ownership().contains(&sessions[1].key));
+
+        // User manually changes FF14 volume to 50% while it is ducked
+        sessions[0].state.volume = 0.50;
+
+        // Focus returns to FF14 -> FF14 stays at user's 50%, NOT snapped back to 80%!
+        let fg_ff14 = Foreground::new(1001, "ffxiv_dx11.exe");
+        let plan2 = engine.reconcile(&mut config, 2000, Some(&fg_ff14), &[], &sessions);
+        assert!(plan2.user_override_detected);
+        assert!(plan2.actions.is_empty());
+        assert!((sessions[0].state.volume - 0.50).abs() < 1e-4);
+
+        // Focus moves to Chrome -> Chrome stays manually muted (untouched),
+        // while FF14 ducks from its NEW user baseline (50%) down to 20% after 180ms.
+        let fg_chrome = Foreground::new(1002, "chrome.exe");
+        let plan3 = reconcile_and_apply_after_delay(&mut engine, &mut config, 3000, Some(&fg_chrome), &mut sessions);
+        assert!(
+            !plan3.actions.iter().any(|a| match a {
+                PlannedAction::Restore { exe_name, .. }
+                | PlannedAction::ApplyMute { exe_name, .. }
+                | PlannedAction::ApplyDuck { exe_name, .. }
+                | PlannedAction::UpdateDuck { exe_name, .. }
+                | PlannedAction::CrashRecover { exe_name, .. } => exe_name == "chrome.exe",
+            }),
+            "manually muted Chrome must never be touched"
+        );
+        assert!(sessions[1].state.muted);
+        assert!((sessions[0].state.volume - 0.20).abs() < 1e-4);
+
+        // Return focus to FF14 -> restores to the user's new 50% baseline, NOT old 80%!
+        let plan4 = engine.reconcile(&mut config, 4000, Some(&fg_ff14), &[], &sessions);
+        apply_plan_to_sessions(&mut engine, &mut config, &plan4, &mut sessions);
+        assert!((sessions[0].state.volume - 0.50).abs() < 1e-4);
+    }
+
+    #[test]
+    fn switching_background_mode_does_not_alter_foreground_live_audio() {
+        let mut config = AppConfig::default();
+        let mut rule = AppRule::default_for("ffxiv_dx11.exe");
+        rule.linked = true;
+        rule.mode = BackgroundMode::Duck;
+        rule.duck_percent = 20;
+        config.upsert_rule(rule);
+
+        let mut engine = FocusFaderEngine::from_config(&config);
+        let sessions = vec![make_session("s-ff14", 1001, "ffxiv_dx11.exe", 0.80, false)];
+        let fg_ff14 = Foreground::new(1001, "ffxiv_dx11.exe");
+
+        // Switch mode DUCK -> MUTE while FF14 is in foreground
+        let mut r = config.effective_rule("ffxiv_dx11.exe");
+        r.mode = BackgroundMode::Mute;
+        config.upsert_rule(r);
+
+        let plan = engine.reconcile(&mut config, 1000, Some(&fg_ff14), &[], &sessions);
+        assert!(
+            plan.actions.is_empty(),
+            "changing background mode must never mute or alter foreground audio"
+        );
+    }
+
+    #[test]
+    fn rapid_alt_tab_intermediate_foreground_handled_cleanly() {
+        let mut config = AppConfig::default();
+        let mut ff14 = AppRule::default_for("ffxiv_dx11.exe");
+        ff14.linked = true;
+        ff14.mode = BackgroundMode::Duck;
+        ff14.duck_percent = 20;
+        config.upsert_rule(ff14);
+
+        let mut engine = FocusFaderEngine::from_config(&config);
+        let mut sessions = vec![make_session("s-ff14", 1001, "ffxiv_dx11.exe", 0.85, false)];
+
+        // FF14 is ducked while Notepad is active (after 180ms delay)
+        let fg_note = Foreground::new(2000, "notepad.exe");
+        let _ = reconcile_and_apply_after_delay(&mut engine, &mut config, 1000, Some(&fg_note), &mut sessions);
+        assert!((sessions[0].state.volume - 0.20).abs() < 1e-4);
+
+        // User rapidly Alt+Tabs through FF14 on the way to Discord:
+        // intermediate=[FF14], final foreground=Discord -> FF14 stays safely owned & ducked
+        let fg_ff14 = Foreground::new(1001, "ffxiv_dx11.exe");
+        let fg_discord = Foreground::new(3000, "discord.exe");
+        let p2 = engine.reconcile(
+            &mut config,
+            1100,
+            Some(&fg_discord),
+            &[fg_ff14.clone()],
+            &sessions,
+        );
+        assert!(p2.actions.is_empty());
+        assert!(engine.ownership().contains(&sessions[0].key));
+
+        // Finally land on FF14 -> restores cleanly to 85%
+        let p3 = engine.reconcile(&mut config, 1500, Some(&fg_ff14), &[], &sessions);
+        apply_plan_to_sessions(&mut engine, &mut config, &p3, &mut sessions);
+        assert!((sessions[0].state.volume - 0.85).abs() < 1e-4);
+    }
+
+    #[test]
+    fn turning_link_off_restores_owned_session_and_never_touches_again() {
+        let mut config = AppConfig::default();
+        let mut rule = AppRule::default_for("ffxiv_dx11.exe");
+        rule.linked = true;
+        rule.mode = BackgroundMode::Duck;
+        rule.duck_percent = 25;
+        config.upsert_rule(rule);
+
+        let mut engine = FocusFaderEngine::from_config(&config);
+        let mut sessions = vec![make_session("s-ff14", 1001, "ffxiv_dx11.exe", 0.90, false)];
+
+        let fg_other = Foreground::new(2000, "discord.exe");
+        let _ = reconcile_and_apply_after_delay(&mut engine, &mut config, 1000, Some(&fg_other), &mut sessions);
+        assert!((sessions[0].state.volume - 0.25).abs() < 1e-4);
+
+        // User switches LINK OFF while FF14 is still in the background
+        let mut updated = config.effective_rule("ffxiv_dx11.exe");
+        updated.linked = false;
+        config.upsert_rule(updated);
+
+        let p2 = engine.reconcile(&mut config, 2000, Some(&fg_other), &[], &sessions);
+        apply_plan_to_sessions(&mut engine, &mut config, &p2, &mut sessions);
+        assert!((sessions[0].state.volume - 0.90).abs() < 1e-4);
+
+        // Subsequent passes leave FF14 completely untouched
+        let p3 = engine.reconcile(&mut config, 3000, Some(&fg_other), &[], &sessions);
+        assert!(p3.actions.is_empty());
+    }
+
+    #[test]
+    fn timed_pause_restores_sessions_and_auto_resumes_at_deadline() {
+        let mut config = AppConfig::default();
+        let mut rule = AppRule::default_for("ffxiv_dx11.exe");
+        rule.linked = true;
+        rule.mode = BackgroundMode::Duck;
+        rule.duck_percent = 15;
+        config.upsert_rule(rule);
+
+        let mut engine = FocusFaderEngine::from_config(&config);
+        let mut sessions = vec![make_session("s-ff14", 1001, "ffxiv_dx11.exe", 0.80, false)];
+        let fg_other = Foreground::new(2000, "notepad.exe");
+
+        let _ = reconcile_and_apply_after_delay(&mut engine, &mut config, 1_000, Some(&fg_other), &mut sessions);
+        assert!((sessions[0].state.volume - 0.15).abs() < 1e-4);
+
+        // Pause for 30 minutes (1_800_000 ms)
+        config.paused = true;
+        config.pause_until_epoch_ms = Some(1_801_000);
+        let p2 = engine.reconcile(&mut config, 2_000, Some(&fg_other), &[], &sessions);
+        apply_plan_to_sessions(&mut engine, &mut config, &p2, &mut sessions);
+        assert!((sessions[0].state.volume - 0.80).abs() < 1e-4);
+        assert!(!p2.auto_resumed);
+
+        // Deadline reached -> auto-resume and duck backgrounded FF14 again (after 180ms delay)
+        let p3 = engine.reconcile(&mut config, 1_801_000, Some(&fg_other), &[], &sessions);
+        assert!(p3.auto_resumed);
+        assert!(!config.paused);
+        assert_eq!(config.pause_until_epoch_ms, None);
+        let p3b = engine.reconcile(&mut config, 1_801_180, Some(&fg_other), &[], &sessions);
+        apply_plan_to_sessions(&mut engine, &mut config, &p3b, &mut sessions);
+        assert!((sessions[0].state.volume - 0.15).abs() < 1e-4);
+    }
+
+    #[test]
+    fn startup_crash_recovery_restores_leftover_session_and_clears_marker() {
+        let mut config = AppConfig::default();
+        let mut rule = AppRule::default_for("ffxiv_dx11.exe");
+        rule.linked = true;
+        rule.mode = BackgroundMode::Duck;
+        rule.duck_percent = 20;
+        // Simulate previous process crashing while FF14 was ducked from 85% to 20%
+        rule.managed_active = true;
+        rule.last_restore_volume = Some(0.85);
+        rule.last_restore_muted = Some(false);
+        config.upsert_rule(rule);
+
+        let mut engine = FocusFaderEngine::from_config(&config);
+        assert_eq!(engine.pending_crash_recoveries(), 1);
+
+        let mut sessions = vec![make_session("s-ff14", 1001, "ffxiv_dx11.exe", 0.20, false)];
+        let fg_ff14 = Foreground::new(1001, "ffxiv_dx11.exe");
+
+        let plan = engine.reconcile(&mut config, 1_000, Some(&fg_ff14), &[], &sessions);
+        assert_eq!(plan.actions.len(), 1);
+        assert!(matches!(plan.actions[0], PlannedAction::CrashRecover { .. }));
+        apply_plan_to_sessions(&mut engine, &mut config, &plan, &mut sessions);
+
+        assert!((sessions[0].state.volume - 0.85).abs() < 1e-4);
+        assert!(!sessions[0].state.muted);
+        assert_eq!(engine.pending_crash_recoveries(), 0);
+        assert!(!config.find_rule("ffxiv_dx11.exe").unwrap().managed_active);
+    }
+
+    #[test]
+    fn duck_percent_update_while_backgrounded_preserves_original_volume() {
+        let mut config = AppConfig::default();
+        let mut rule = AppRule::default_for("ffxiv_dx11.exe");
+        rule.linked = true;
+        rule.mode = BackgroundMode::Duck;
+        rule.duck_percent = 30;
+        config.upsert_rule(rule);
+
+        let mut engine = FocusFaderEngine::from_config(&config);
+        let mut sessions = vec![make_session("s-ff14", 1001, "ffxiv_dx11.exe", 0.90, false)];
+        let fg_other = Foreground::new(2000, "discord.exe");
+
+        let _ = reconcile_and_apply_after_delay(&mut engine, &mut config, 1_000, Some(&fg_other), &mut sessions);
+        assert!((sessions[0].state.volume - 0.30).abs() < 1e-4);
+
+        // User lowers duck target from 30% -> 10% while FF14 is in background
+        let mut r = config.effective_rule("ffxiv_dx11.exe");
+        r.duck_percent = 10;
+        config.upsert_rule(r);
+
+        let p2 = engine.reconcile(&mut config, 2_000, Some(&fg_other), &[], &sessions);
+        assert!(matches!(p2.actions[0], PlannedAction::UpdateDuck { .. }));
+        apply_plan_to_sessions(&mut engine, &mut config, &p2, &mut sessions);
+        assert!((sessions[0].state.volume - 0.10).abs() < 1e-4);
+
+        // Return focus to FF14 -> must restore to original 90%, not 30%!
+        let fg_ff14 = Foreground::new(1001, "ffxiv_dx11.exe");
+        let p3 = engine.reconcile(&mut config, 3_000, Some(&fg_ff14), &[], &sessions);
+        apply_plan_to_sessions(&mut engine, &mut config, &p3, &mut sessions);
+        assert!((sessions[0].state.volume - 0.90).abs() < 1e-4);
+    }
+
+    #[test]
+    fn clean_shutdown_restores_all_owned_sessions_immediately() {
+        let mut config = AppConfig::default();
+        let mut rule = AppRule::default_for("ffxiv_dx11.exe");
+        rule.linked = true;
+        rule.mode = BackgroundMode::Duck;
+        rule.duck_percent = 20;
+        config.upsert_rule(rule);
+
+        let mut engine = FocusFaderEngine::from_config(&config);
+        let mut sessions = vec![make_session("s-ff14", 1001, "ffxiv_dx11.exe", 0.75, false)];
+        let fg_other = Foreground::new(2000, "notepad.exe");
+
+        let _ = reconcile_and_apply_after_delay(&mut engine, &mut config, 1_000, Some(&fg_other), &mut sessions);
+        assert!((sessions[0].state.volume - 0.20).abs() < 1e-4);
+
+        let shutdown_actions = engine.plan_shutdown_restore(&mut config);
+        assert_eq!(shutdown_actions.len(), 1);
+        assert!(matches!(
+            shutdown_actions[0],
+            PlannedAction::Restore {
+                target: AudioState { volume, muted: false },
+                fade: false,
+                ..
+            } if (volume - 0.75).abs() < 1e-4
+        ));
+        assert!(engine.ownership().is_empty());
+        assert!(!config.find_rule("ffxiv_dx11.exe").unwrap().managed_active);
+    }
+
+    #[test]
+    fn fixed_180ms_delay_waits_cancels_on_return_and_triggers_after_elapsed() {
+        let mut config = AppConfig::default();
+        let mut rule = AppRule::default_for("ffxiv_dx11.exe");
+        rule.linked = true;
+        rule.mode = BackgroundMode::Duck;
+        rule.duck_percent = 20;
+        config.upsert_rule(rule);
+
+        let mut engine = FocusFaderEngine::from_config(&config);
+        let mut sessions = vec![make_session("s-ff14", 1001, "ffxiv_dx11.exe", 0.80, false)];
+        let fg_game = Foreground::new(1001, "ffxiv_dx11.exe");
+        let fg_other = Foreground::new(2000, "notepad.exe");
+
+        // t=1000ms: goes to background -> starts 180ms internal delay, no action yet
+        let p1 = engine.reconcile(&mut config, 1_000, Some(&fg_other), &[], &sessions);
+        assert!(p1.actions.is_empty());
+        assert!(p1.has_deferred_restore);
+
+        // t=1120ms (120ms elapsed < 180ms): still no action
+        let p2 = engine.reconcile(&mut config, 1_120, Some(&fg_other), &[], &sessions);
+        assert!(p2.actions.is_empty());
+
+        // t=1150ms: returns to foreground before 180ms -> cancels timer
+        let p3 = engine.reconcile(&mut config, 1_150, Some(&fg_game), &[], &sessions);
+        assert!(p3.actions.is_empty());
+
+        // t=2000ms: goes to background again -> fresh 180ms timer (must NOT trigger at 2100ms)
+        let p4 = engine.reconcile(&mut config, 2_000, Some(&fg_other), &[], &sessions);
+        assert!(p4.actions.is_empty());
+        let p5 = engine.reconcile(&mut config, 2_100, Some(&fg_other), &[], &sessions);
+        assert!(p5.actions.is_empty());
+
+        // t=2180ms (180ms elapsed since 2000ms): triggers DUCK!
+        let p6 = engine.reconcile(&mut config, 2_180, Some(&fg_other), &[], &sessions);
+        assert_eq!(p6.actions.len(), 1);
+        apply_plan_to_sessions(&mut engine, &mut config, &p6, &mut sessions);
+        assert!((sessions[0].state.volume - 0.20).abs() < 1e-4);
+
+        // Returning to foreground restores immediately
+        let p7 = engine.reconcile(&mut config, 2_250, Some(&fg_game), &[], &sessions);
+        assert_eq!(p7.actions.len(), 1);
+        apply_plan_to_sessions(&mut engine, &mut config, &p7, &mut sessions);
+        assert!((sessions[0].state.volume - 0.80).abs() < 1e-4);
+    }
+
+    #[test]
+    fn per_app_delay_seconds_coexists_with_180ms_and_cancels_on_return() {
+        let mut config = AppConfig::default();
+        let mut rule = AppRule::default_for("ffxiv_dx11.exe");
+        rule.linked = true;
+        rule.mode = BackgroundMode::Mute;
+        rule.delay_enabled = true;
+        rule.delay_seconds = 3;
+        config.upsert_rule(rule);
+
+        let mut engine = FocusFaderEngine::from_config(&config);
+        let mut sessions = vec![make_session("s-ff14", 1001, "ffxiv_dx11.exe", 0.80, false)];
+        let fg_game = Foreground::new(1001, "ffxiv_dx11.exe");
+        let fg_other = Foreground::new(2000, "notepad.exe");
+
+        // Goes to background at 1000ms -> no trigger at 1000ms or 2500ms (< 3000ms)
+        let p1 = engine.reconcile(&mut config, 1_000, Some(&fg_other), &[], &sessions);
+        assert!(p1.actions.is_empty());
+        let p2 = engine.reconcile(&mut config, 2_500, Some(&fg_other), &[], &sessions);
+        assert!(p2.actions.is_empty());
+
+        // Returns to foreground at 3000ms -> cancels delay
+        let p3 = engine.reconcile(&mut config, 3_000, Some(&fg_game), &[], &sessions);
+        assert!(p3.actions.is_empty());
+
+        // Goes to background again at 4000ms -> triggers MUTE at 7000ms
+        let _ = engine.reconcile(&mut config, 4_000, Some(&fg_other), &[], &sessions);
+        let p4 = engine.reconcile(&mut config, 6_500, Some(&fg_other), &[], &sessions);
+        assert!(p4.actions.is_empty());
+        let p5 = engine.reconcile(&mut config, 7_000, Some(&fg_other), &[], &sessions);
+        assert_eq!(p5.actions.len(), 1);
+        apply_plan_to_sessions(&mut engine, &mut config, &p5, &mut sessions);
+        assert!(sessions[0].state.muted);
+
+        // Return to foreground, then turn delay_enabled OFF while preserving delay_seconds = 3
+        let p_ret = engine.reconcile(&mut config, 7_500, Some(&fg_game), &[], &sessions);
+        apply_plan_to_sessions(&mut engine, &mut config, &p_ret, &mut sessions);
+        assert!(!sessions[0].state.muted);
+
+        let mut updated = config.effective_rule("ffxiv_dx11.exe");
+        updated.delay_enabled = false;
+        config.upsert_rule(updated);
+        assert_eq!(config.find_rule("ffxiv_dx11.exe").unwrap().delay_seconds, 3);
+
+        // Now background triggers immediately after 180ms (not 3000ms)
+        let _ = engine.reconcile(&mut config, 8_000, Some(&fg_other), &[], &sessions);
+        let p6 = engine.reconcile(&mut config, 8_180, Some(&fg_other), &[], &sessions);
+        assert_eq!(p6.actions.len(), 1);
+    }
+}
