@@ -8,8 +8,9 @@ pub mod platform;
 pub mod state;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -32,7 +33,18 @@ use crate::state::{AppRuntime, WakeReason};
 const TRAY_ID: &str = "luna-focus-fader-tray";
 const ICON_ACTIVE_BYTES: &[u8] = include_bytes!("../icons/tray-active.png");
 const ICON_PAUSED_BYTES: &[u8] = include_bytes!("../icons/tray-paused.png");
+const PANEL_DESTROY_GRACE_MS: u64 = 200;
+const PANEL_SHOW_FOCUS_GRACE_MS: u64 = 600;
 static SETTINGS_WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
+static PANEL_HIDE_GEN: AtomicU64 = AtomicU64::new(0);
+static PANEL_SHOWN_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_epoch_ms_u64() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 #[cfg(windows)]
 fn webview_hwnd_raw(win: &tauri::WebviewWindow) -> isize {
@@ -80,8 +92,101 @@ fn resolve_config_path(app: &AppHandle) -> PathBuf {
     PathBuf::from("luna-focus-fader-config.json")
 }
 
+fn ensure_main_window(app: &AppHandle, runtime: &Arc<AppRuntime>) -> Option<tauri::WebviewWindow> {
+    if let Some(existing) = app.get_webview_window("main") {
+        return Some(existing);
+    }
+    let mut builder = WebviewWindowBuilder::new(
+        app,
+        "main",
+        WebviewUrl::App("index.html".into()),
+    )
+    .title("LUNA Focus Fader")
+    .inner_size(740.0, 490.0)
+    .min_inner_size(460.0, 420.0)
+    .resizable(true)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .visible(false);
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon).ok()?;
+    }
+
+    let win = builder.build().ok()?;
+    let h_events = app.clone();
+    let rt_events = Arc::clone(runtime);
+    win.on_window_event(move |event| match event {
+        WindowEvent::Focused(false) => {
+            let since_show = now_epoch_ms_u64().saturating_sub(PANEL_SHOWN_AT_MS.load(Ordering::SeqCst));
+            if since_show >= PANEL_SHOW_FOCUS_GRACE_MS && !is_settings_window_active(&h_events) {
+                hide_drawer_if_applicable(&h_events, &rt_events);
+            }
+        }
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            if let Some(w) = h_events.get_webview_window("main") {
+                let hwnd = webview_hwnd_raw(&w);
+                set_window_no_activate(hwnd, true);
+                let _ = w.hide();
+                hide_window_direct(hwnd);
+                update_outside_click_watch(hwnd, false, 0);
+            }
+            rt_events.set_panel_visible(false);
+            schedule_main_panel_destroy(&h_events, &rt_events);
+        }
+        WindowEvent::Destroyed => {
+            rt_events.set_panel_visible(false);
+            update_outside_click_watch(0, false, 0);
+        }
+        _ => {}
+    });
+    Some(win)
+}
+
+fn schedule_main_panel_destroy(app: &AppHandle, runtime: &Arc<AppRuntime>) {
+    let gen = PANEL_HIDE_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let app_clone = app.clone();
+    let rt_clone = Arc::clone(runtime);
+    std::thread::Builder::new()
+        .name("luna-webview-reaper".to_string())
+        .spawn(move || {
+            // Brief grace so hide_panel IPC finishes cleanly before destroying WebView2.
+            std::thread::sleep(Duration::from_millis(PANEL_DESTROY_GRACE_MS));
+            if PANEL_HIDE_GEN.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            if rt_clone.is_panel_visible()
+                || rt_clone.current_settings().always_on_top
+                || is_settings_window_active(&app_clone)
+            {
+                return;
+            }
+            let app_ui = app_clone.clone();
+            let rt_ui = Arc::clone(&rt_clone);
+            let _ = app_clone.run_on_main_thread(move || {
+                if PANEL_HIDE_GEN.load(Ordering::SeqCst) != gen
+                    || rt_ui.is_panel_visible()
+                    || rt_ui.current_settings().always_on_top
+                    || is_settings_window_active(&app_ui)
+                {
+                    return;
+                }
+                if let Some(win) = app_ui.get_webview_window("main") {
+                    update_outside_click_watch(0, false, 0);
+                    let _ = win.destroy();
+                }
+            });
+        })
+        .ok();
+}
+
 pub fn show_main_panel(app: &AppHandle, runtime: &Arc<AppRuntime>) {
-    let Some(win) = app.get_webview_window("main") else {
+    // Cancel any pending idle WebView2 destruction and record show timestamp.
+    PANEL_HIDE_GEN.fetch_add(1, Ordering::SeqCst);
+    PANEL_SHOWN_AT_MS.store(now_epoch_ms_u64(), Ordering::SeqCst);
+    let Some(win) = ensure_main_window(app, runtime) else {
         return;
     };
     if let Some(mon) = cursor_monitor_info() {
@@ -121,6 +226,7 @@ pub fn hide_drawer_if_applicable(app: &AppHandle, runtime: &Arc<AppRuntime>) {
     }
     runtime.set_panel_visible(false);
     update_outside_click_watch(hwnd, false, 0);
+    schedule_main_panel_destroy(app, runtime);
 }
 
 pub fn toggle_main_panel(app: &AppHandle, runtime: &Arc<AppRuntime>) {
@@ -133,10 +239,11 @@ pub fn toggle_main_panel(app: &AppHandle, runtime: &Arc<AppRuntime>) {
             hide_window_direct(hwnd);
             runtime.set_panel_visible(false);
             update_outside_click_watch(hwnd, false, 0);
-        } else {
-            show_main_panel(app, runtime);
+            schedule_main_panel_destroy(app, runtime);
+            return;
         }
     }
+    show_main_panel(app, runtime);
 }
 
 pub fn apply_display_mode_to_window(app: &AppHandle, _display_mode: &str, _always_on_top: bool) {
@@ -332,8 +439,11 @@ pub fn refresh_global_hotkeys(
         let handle = app.clone();
         gs.on_shortcut(open_str.as_str(), move |_app, _shortcut, event| {
             if event.state == ShortcutState::Pressed {
+                let h = handle.clone();
                 let runtime = handle.state::<Arc<AppRuntime>>().inner().clone();
-                toggle_main_panel(&handle, &runtime);
+                tauri::async_runtime::spawn(async move {
+                    toggle_main_panel(&h, &runtime);
+                });
             }
         })
         .map_err(|e| format!("Invalid Open hotkey '{open_str}': {e}"))?;
@@ -378,7 +488,13 @@ fn setup_tray(
         .on_menu_event(|app, event| {
             let runtime = app.state::<Arc<AppRuntime>>().inner().clone();
             match event.id.as_ref() {
-                "open" => show_main_panel(app, &runtime),
+                "open" => {
+                    let h = app.clone();
+                    let rt = Arc::clone(&runtime);
+                    tauri::async_runtime::spawn(async move {
+                        show_main_panel(&h, &rt);
+                    });
+                }
                 "toggle_pause" => {
                     if let Ok(settings) = runtime.toggle_pause() {
                         refresh_tray_status(app, settings.paused);
@@ -417,9 +533,11 @@ fn setup_tray(
                 ..
             } = event
             {
-                let app = tray.app_handle();
+                let app = tray.app_handle().clone();
                 let runtime = app.state::<Arc<AppRuntime>>().inner().clone();
-                toggle_main_panel(app, &runtime);
+                tauri::async_runtime::spawn(async move {
+                    toggle_main_panel(&app, &runtime);
+                });
             }
         })
         .build(app)?;
@@ -580,11 +698,18 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building LUNA Focus Fader");
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|app_handle, event| match event {
+        RunEvent::ExitRequested { api, code, .. } => {
+            // Keep Rust audio automation engine & tray resident when all WebView2 windows are destroyed.
+            if code.is_none() {
+                api.prevent_exit();
+            }
+        }
+        RunEvent::Exit => {
             if let Some(runtime) = app_handle.try_state::<Arc<AppRuntime>>() {
                 runtime.shutdown_restore_all();
             }
         }
+        _ => {}
     });
 }
