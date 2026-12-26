@@ -10,7 +10,7 @@ https://github.com/user-attachments/assets/a349cc58-59d2-4c5c-af6c-3d0920dca16f
 
 
 
-**Language / 言語:** [日本語](#日本語) | [English](#english)
+**言語 / Language:** [日本語](#日本語) | [English](#english)
 
 ---
 
