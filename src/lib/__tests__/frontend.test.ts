@@ -185,5 +185,31 @@ describe("bridge state invariants (separation of live mute & background mode)", 
     expect(ff14.muted).toBe(true);
     // Master output device volume reported in integer % units
     expect(snap.master.volumePercent).toBe(74);
+
+    // Raising volume above 0% while muted immediately unmutes and clears automationActive
+    await bridge.setSessionVolume("demo-ff14", 40);
+    const afterUnmute = await bridge.getSnapshot();
+    const ff14After = afterUnmute.sessions.find((s) => s.id === "demo-ff14")!;
+    expect(ff14After.volumePercent).toBe(40);
+    expect(ff14After.muted).toBe(false);
+    expect(ff14After.automationActive).toBe(false);
+  });
+
+  it("defaults checkUpdatesOnStartup to true and supports manual check & toast dismissal", async () => {
+    const bridge = createBrowserDemoBridge();
+    const snap = await bridge.getSnapshot();
+    expect(snap.settings.checkUpdatesOnStartup).toBe(true);
+    expect(snap.settings.appVersion).toBe("1.1.0");
+
+    const updated = await bridge.updateSettings({ checkUpdatesOnStartup: false });
+    expect(updated.checkUpdatesOnStartup).toBe(false);
+
+    const status = await bridge.checkForUpdates();
+    expect(status.checking).toBe(false);
+    expect(status.error).toBeNull();
+    expect(status.manualCheckUpToDate).toBe(true);
+
+    const dismissed = await bridge.dismissUpdateToast("1.2.0");
+    expect(dismissed.toastDismissedVersion).toBe("1.2.0");
   });
 });

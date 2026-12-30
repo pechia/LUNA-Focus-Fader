@@ -9,9 +9,12 @@ interface HeaderProps {
   pauseUntilEpochMs: number | null;
   nowEpochMs: number;
   alwaysOnTop: boolean;
+  availableUpdateVersion: string | null;
   onSetPaused: (paused: boolean) => void;
   onToggleAlwaysOnTop: () => void;
   onOpenSettings: () => void;
+  onOpenUpdateModal: () => void;
+  onDismissUpdatePill: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = React.memo(function Header({
@@ -20,9 +23,12 @@ export const Header: React.FC<HeaderProps> = React.memo(function Header({
   pauseUntilEpochMs,
   nowEpochMs,
   alwaysOnTop,
+  availableUpdateVersion,
   onSetPaused,
   onToggleAlwaysOnTop,
   onOpenSettings,
+  onOpenUpdateModal,
+  onDismissUpdatePill,
 }) {
   const t = getStrings(language);
   const remaining = paused ? formatPauseRemaining(pauseUntilEpochMs, nowEpochMs) : null;
@@ -37,6 +43,31 @@ export const Header: React.FC<HeaderProps> = React.memo(function Header({
           FOCUS FADER
         </span>
       </div>
+
+      {availableUpdateVersion && (
+        <div className="update-pill-group">
+          <button
+            type="button"
+            className="update-pill-btn"
+            onClick={onOpenUpdateModal}
+            title={t.updatePillLabel(availableUpdateVersion)}
+          >
+            <span className="update-pill-dot" aria-hidden="true" />
+            <span className="update-pill-text">
+              {t.updatePillLabel(availableUpdateVersion)}
+            </span>
+          </button>
+          <button
+            type="button"
+            className="update-pill-dismiss"
+            onClick={onDismissUpdatePill}
+            title={t.closeLabel}
+            aria-label={t.closeLabel}
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       <div className="header-controls">
         <div

@@ -96,6 +96,7 @@ pub struct SettingsDto {
     pub fade_duration_ms: u32,
     pub launch_at_startup: bool,
     pub startup_prompt_dismissed: bool,
+    pub check_updates_on_startup: bool,
     pub paused: bool,
     pub pause_until_epoch_ms: Option<u64>,
     pub hotkeys: HotkeyConfigDto,
@@ -123,6 +124,7 @@ pub struct SettingsPatchDto {
     pub fade_duration_ms: Option<u32>,
     pub launch_at_startup: Option<bool>,
     pub startup_prompt_dismissed: Option<bool>,
+    pub check_updates_on_startup: Option<bool>,
     pub hotkey_open_panel: Option<String>,
     pub hotkey_toggle_pause: Option<String>,
 }
@@ -356,13 +358,26 @@ impl AppRuntime {
                     *fade,
                     *duration_ms,
                 ),
-                PlannedAction::ApplyMute { key, .. } => self.audio.fade_session_volume(
-                    key,
-                    0.0,
-                    Some(true),
-                    true,
-                    DEFAULT_FADE_DURATION_MS,
-                ),
+                PlannedAction::ApplyMute { key, original, .. } => {
+                    let res = self.audio.fade_session_volume(
+                        key,
+                        0.0,
+                        Some(true),
+                        true,
+                        DEFAULT_FADE_DURATION_MS,
+                    );
+                    match res {
+                        Ok(post_state) if post_state.muted => {
+                            // Restore the pre-mute volume scalar while muted (silent) so the
+                            // session never sits at 0% volume if unmuted via Windows mixer or
+                            // carried over across process restarts.
+                            self.audio
+                                .set_session_volume(key, original.volume)
+                                .or(Ok(post_state))
+                        }
+                        other => other,
+                    }
+                }
                 PlannedAction::Restore {
                     key,
                     target,
@@ -486,35 +501,43 @@ impl AppRuntime {
                 .cloned()
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| "session not found".to_string())?;
+            let fallback_exe = session_id.strip_prefix("app:").unwrap_or_default().to_string();
+            let mut cleared_any = false;
             for key in &keys {
-                if inner.engine.on_manual_ui_adjustment(key) {
-                    let exe = inner
-                        .last_snapshot
-                        .sessions
-                        .iter()
-                        .find(|s| &s.key == key)
-                        .map(|s| s.exe_name.clone());
-                    if let Some(exe) = exe {
-                        if !inner.engine.ownership().has_owned_for_exe(&exe) {
-                            if inner.config.set_recovery_marker(&exe, false, None, None) {
-                                inner.save_config(WriteMode::RecoveryMarkersOnly);
-                            }
-                        }
+                let exe = inner
+                    .last_snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| &s.key == key)
+                    .map(|s| s.exe_name.clone())
+                    .unwrap_or_else(|| fallback_exe.clone());
+                inner.engine.on_manual_ui_adjustment(key, &exe);
+                if !exe.is_empty() && !inner.engine.ownership().has_owned_for_exe(&exe) {
+                    if inner.config.set_recovery_marker(&exe, false, None, None) {
+                        cleared_any = true;
                     }
                 }
+            }
+            if cleared_any {
+                inner.save_config(WriteMode::RecoveryMarkersOnly);
             }
             keys
         };
         let scalar = (volume_percent.min(100) as f32) / 100.0;
+        let should_unmute = volume_percent > 0;
         let mut last_err = None;
         let mut any_ok = false;
         for key in &keys {
+            if should_unmute {
+                let _ = self.audio.set_session_mute(key, false);
+            }
             match self.audio.set_session_volume(key, scalar) {
                 Ok(_) => any_ok = true,
                 Err(e) => last_err = Some(e),
             }
         }
         if any_ok {
+            self.wake(WakeReason::AudioTopologyOrSession);
             Ok(())
         } else {
             Err(last_err.unwrap_or_else(|| "session not found".to_string()))
@@ -530,22 +553,25 @@ impl AppRuntime {
                 .cloned()
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| "session not found".to_string())?;
+            let fallback_exe = session_id.strip_prefix("app:").unwrap_or_default().to_string();
+            let mut cleared_any = false;
             for key in &keys {
-                if inner.engine.on_manual_ui_adjustment(key) {
-                    let exe = inner
-                        .last_snapshot
-                        .sessions
-                        .iter()
-                        .find(|s| &s.key == key)
-                        .map(|s| s.exe_name.clone());
-                    if let Some(exe) = exe {
-                        if !inner.engine.ownership().has_owned_for_exe(&exe) {
-                            if inner.config.set_recovery_marker(&exe, false, None, None) {
-                                inner.save_config(WriteMode::RecoveryMarkersOnly);
-                            }
-                        }
+                let exe = inner
+                    .last_snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| &s.key == key)
+                    .map(|s| s.exe_name.clone())
+                    .unwrap_or_else(|| fallback_exe.clone());
+                inner.engine.on_manual_ui_adjustment(key, &exe);
+                if !exe.is_empty() && !inner.engine.ownership().has_owned_for_exe(&exe) {
+                    if inner.config.set_recovery_marker(&exe, false, None, None) {
+                        cleared_any = true;
                     }
                 }
+            }
+            if cleared_any {
+                inner.save_config(WriteMode::RecoveryMarkersOnly);
             }
             keys
         };
@@ -558,6 +584,7 @@ impl AppRuntime {
             }
         }
         if any_ok {
+            self.wake(WakeReason::AudioTopologyOrSession);
             Ok(())
         } else {
             Err(last_err.unwrap_or_else(|| "session not found".to_string()))
@@ -725,6 +752,9 @@ impl AppRuntime {
             }
             if let Some(dismissed) = patch.startup_prompt_dismissed {
                 inner.config.startup_prompt_dismissed = dismissed;
+            }
+            if let Some(check_updates) = patch.check_updates_on_startup {
+                inner.config.check_updates_on_startup = check_updates;
             }
             if let Some(hk_open) = patch.hotkey_open_panel {
                 let cleaned = hk_open.trim().to_string();
@@ -929,6 +959,7 @@ pub fn settings_dto_from(cfg: &AppConfig) -> SettingsDto {
         fade_duration_ms: cfg.fade_duration_ms,
         launch_at_startup: cfg.launch_at_startup,
         startup_prompt_dismissed: cfg.startup_prompt_dismissed,
+        check_updates_on_startup: cfg.check_updates_on_startup,
         paused: cfg.paused,
         pause_until_epoch_ms: cfg.pause_until_epoch_ms,
         hotkeys: HotkeyConfigDto {

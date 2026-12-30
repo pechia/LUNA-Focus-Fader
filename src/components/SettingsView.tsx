@@ -1,12 +1,21 @@
 import React, { useEffect, useState } from "react";
-import type { Language, SettingsDto, SettingsPatchDto, ThemeId } from "../types/audio";
+import type {
+  Language,
+  SettingsDto,
+  SettingsPatchDto,
+  ThemeId,
+  UpdateStatusDto,
+} from "../types/audio";
 import { normalizeThemeId, THEME_SWATCHES } from "../lib/themes";
 import { formatCapturedHotkey, formatHotkeyDisplay } from "../lib/hotkey";
 import { getStrings, normalizeLanguage } from "../lib/i18n";
 
 interface SettingsViewProps {
   settings: SettingsDto;
+  updateStatus: UpdateStatusDto;
   onUpdate: (patch: SettingsPatchDto) => Promise<void>;
+  onCheckForUpdates: () => void;
+  onOpenUpdateModal: () => void;
   onClose?: () => void;
 }
 
@@ -19,7 +28,10 @@ type CaptureTarget = "openPanel" | "togglePause" | null;
  */
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
+  updateStatus,
   onUpdate,
+  onCheckForUpdates,
+  onOpenUpdateModal,
   onClose,
 }) => {
   const language: Language = normalizeLanguage(settings.language);
@@ -248,7 +260,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {hotkeyError && <div className="hotkey-error">{hotkeyError}</div>}
         </section>
 
-        {/* STARTUP */}
+        {/* STARTUP & UPDATES */}
         <section className="settings-card">
           <div className="setting-row">
             <div className="setting-copy">
@@ -269,6 +281,62 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             >
               <span className="toggle-knob" />
             </button>
+          </div>
+
+          <div className="divider-line" />
+
+          <div className="setting-row">
+            <div className="setting-copy">
+              <span className="setting-label">{t.checkUpdatesOnStartupLabel}</span>
+              <span className="setting-desc">{t.checkUpdatesOnStartupDesc}</span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.checkUpdatesOnStartup}
+              className={`toggle-switch ${settings.checkUpdatesOnStartup ? "is-on" : ""}`}
+              onClick={() =>
+                void onUpdate({
+                  checkUpdatesOnStartup: !settings.checkUpdatesOnStartup,
+                })
+              }
+            >
+              <span className="toggle-knob" />
+            </button>
+          </div>
+
+          <div className="divider-line" />
+
+          <div className="setting-row">
+            <div className="setting-copy">
+              <span className="setting-label">{t.manualUpdateLabel}</span>
+              <span className="setting-desc">
+                {updateStatus.availableVersion
+                  ? t.updateAvailableBadge(updateStatus.availableVersion)
+                  : updateStatus.manualCheckUpToDate
+                    ? t.updateUpToDate
+                    : t.manualUpdateDesc}
+              </span>
+            </div>
+            <div className="update-settings-actions">
+              {updateStatus.availableVersion && (
+                <button
+                  type="button"
+                  className="update-action-btn is-primary"
+                  onClick={onOpenUpdateModal}
+                >
+                  {t.updateNowBtn}
+                </button>
+              )}
+              <button
+                type="button"
+                className="update-action-btn"
+                disabled={updateStatus.checking || updateStatus.downloading}
+                onClick={onCheckForUpdates}
+              >
+                {updateStatus.checking ? t.checkingBtn : t.checkNowBtn}
+              </button>
+            </div>
           </div>
         </section>
 

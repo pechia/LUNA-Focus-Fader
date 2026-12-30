@@ -3,6 +3,7 @@ import type {
   MixerSnapshotDto,
   SettingsDto,
   SettingsPatchDto,
+  UpdateStatusDto,
 } from "../types/audio";
 import { clampDelaySeconds, clampVolumePercent, stepDuckPercent } from "./format";
 import { normalizeThemeId } from "./themes";
@@ -27,8 +28,13 @@ export interface FocusFaderBridge {
   hidePanel(): Promise<void>;
   closeSettings(): Promise<void>;
   setPanelFocusable(focusable: boolean): Promise<void>;
+  getUpdateStatus(): Promise<UpdateStatusDto>;
+  checkForUpdates(): Promise<UpdateStatusDto>;
+  installUpdate(): Promise<void>;
+  dismissUpdateToast(version: string): Promise<UpdateStatusDto>;
   subscribeSnapshot(cb: (snapshot: MixerSnapshotDto) => void): Promise<() => void>;
   subscribeSettings(cb: (settings: SettingsDto) => void): Promise<() => void>;
+  subscribeUpdateStatus(cb: (status: UpdateStatusDto) => void): Promise<() => void>;
 }
 
 declare global {
@@ -116,6 +122,22 @@ function createTauriBridge(): FocusFaderBridge {
       const { invoke } = await import("@tauri-apps/api/core");
       await invoke("set_panel_focusable", { focusable });
     },
+    async getUpdateStatus() {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return invoke<UpdateStatusDto>("get_update_status");
+    },
+    async checkForUpdates() {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return invoke<UpdateStatusDto>("check_for_updates");
+    },
+    async installUpdate() {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("install_update");
+    },
+    async dismissUpdateToast(version) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return invoke<UpdateStatusDto>("dismiss_update_toast", { version });
+    },
     async subscribeSnapshot(cb) {
       const { listen } = await import("@tauri-apps/api/event");
       return listen<MixerSnapshotDto>("mixer:snapshot", (e) => cb(e.payload));
@@ -123,6 +145,10 @@ function createTauriBridge(): FocusFaderBridge {
     async subscribeSettings(cb) {
       const { listen } = await import("@tauri-apps/api/event");
       return listen<SettingsDto>("settings:updated", (e) => cb(e.payload));
+    },
+    async subscribeUpdateStatus(cb) {
+      const { listen } = await import("@tauri-apps/api/event");
+      return listen<UpdateStatusDto>("updater:status", (e) => cb(e.payload));
     },
   };
 }
@@ -134,6 +160,18 @@ function createTauriBridge(): FocusFaderBridge {
 export function createBrowserDemoBridge(): FocusFaderBridge {
   const snapshotListeners = new Set<(snap: MixerSnapshotDto) => void>();
   const settingsListeners = new Set<(s: SettingsDto) => void>();
+  const updateListeners = new Set<(status: UpdateStatusDto) => void>();
+  let updateState: UpdateStatusDto = {
+    checking: false,
+    availableVersion: null,
+    releaseNotes: null,
+    downloading: false,
+    downloadedBytes: 0,
+    totalBytes: null,
+    error: null,
+    toastDismissedVersion: null,
+    manualCheckUpToDate: false,
+  };
   const urlTheme =
     typeof window !== "undefined"
       ? new URLSearchParams(window.location.search).get("theme")
@@ -255,13 +293,14 @@ export function createBrowserDemoBridge(): FocusFaderBridge {
       fadeDurationMs: 500,
       launchAtStartup: false,
       startupPromptDismissed: false,
+      checkUpdatesOnStartup: true,
       paused: false,
       pauseUntilEpochMs: null,
       hotkeys: {
         openPanel: "",
         togglePause: "",
       },
-      appVersion: "1.0.0",
+      appVersion: "1.1.0",
     },
     nowEpochMs: Date.now(),
   };
@@ -305,7 +344,14 @@ export function createBrowserDemoBridge(): FocusFaderBridge {
       state = {
         ...state,
         sessions: state.sessions.map((s) =>
-          s.id === sessionId ? { ...s, volumePercent: clamped } : s,
+          s.id === sessionId
+            ? {
+                ...s,
+                volumePercent: clamped,
+                muted: clamped > 0 ? false : s.muted,
+                automationActive: false,
+              }
+            : s,
         ),
       };
       emitAll();
@@ -313,7 +359,9 @@ export function createBrowserDemoBridge(): FocusFaderBridge {
     async setSessionMute(sessionId, muted) {
       state = {
         ...state,
-        sessions: state.sessions.map((s) => (s.id === sessionId ? { ...s, muted } : s)),
+        sessions: state.sessions.map((s) =>
+          s.id === sessionId ? { ...s, muted, automationActive: false } : s,
+        ),
       };
       emitAll();
     },
@@ -428,6 +476,8 @@ export function createBrowserDemoBridge(): FocusFaderBridge {
           launchAtStartup: patch.launchAtStartup ?? state.settings.launchAtStartup,
           startupPromptDismissed:
             patch.startupPromptDismissed ?? state.settings.startupPromptDismissed,
+          checkUpdatesOnStartup:
+            patch.checkUpdatesOnStartup ?? state.settings.checkUpdatesOnStartup,
           hotkeys: {
             openPanel: patch.hotkeyOpenPanel ?? state.settings.hotkeys.openPanel,
             togglePause: patch.hotkeyTogglePause ?? state.settings.hotkeys.togglePause,
@@ -447,6 +497,20 @@ export function createBrowserDemoBridge(): FocusFaderBridge {
     async hidePanel() {},
     async closeSettings() {},
     async setPanelFocusable() {},
+    async getUpdateStatus() {
+      return updateState;
+    },
+    async checkForUpdates() {
+      updateState = { ...updateState, checking: false, manualCheckUpToDate: true, error: null };
+      for (const cb of updateListeners) cb(updateState);
+      return updateState;
+    },
+    async installUpdate() {},
+    async dismissUpdateToast(version) {
+      updateState = { ...updateState, toastDismissedVersion: version };
+      for (const cb of updateListeners) cb(updateState);
+      return updateState;
+    },
     async subscribeSnapshot(cb) {
       snapshotListeners.add(cb);
       ensureMeterTimer();
@@ -462,6 +526,12 @@ export function createBrowserDemoBridge(): FocusFaderBridge {
       settingsListeners.add(cb);
       return () => {
         settingsListeners.delete(cb);
+      };
+    },
+    async subscribeUpdateStatus(cb) {
+      updateListeners.add(cb);
+      return () => {
+        updateListeners.delete(cb);
       };
     },
   };

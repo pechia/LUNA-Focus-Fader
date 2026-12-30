@@ -261,6 +261,7 @@ pub struct AppConfig {
     pub fade_duration_ms: u32,
     pub launch_at_startup: bool,
     pub startup_prompt_dismissed: bool,
+    pub check_updates_on_startup: bool,
     pub paused: bool,
     pub pause_until_epoch_ms: Option<u64>,
     pub polling_interval_ms: u32,
@@ -282,6 +283,7 @@ impl Default for AppConfig {
             fade_duration_ms: DEFAULT_FADE_DURATION_MS,
             launch_at_startup: false,
             startup_prompt_dismissed: false,
+            check_updates_on_startup: true,
             paused: false,
             pause_until_epoch_ms: None,
             polling_interval_ms: DEFAULT_POLLING_INTERVAL_MS,
@@ -440,6 +442,10 @@ impl AppConfig {
             "startup_prompt_dismissed".to_string(),
             JsonValue::Bool(self.startup_prompt_dismissed),
         );
+        root.insert(
+            "check_updates_on_startup".to_string(),
+            JsonValue::Bool(self.check_updates_on_startup),
+        );
         root.insert("paused".to_string(), JsonValue::Bool(self.paused));
         root.insert(
             "pause_until_epoch_ms".to_string(),
@@ -563,6 +569,12 @@ impl AppConfig {
             .and_then(|v| v.as_bool())
         {
             cfg.startup_prompt_dismissed = b;
+        }
+        if let Some(b) = obj
+            .get("check_updates_on_startup")
+            .and_then(|v| v.as_bool())
+        {
+            cfg.check_updates_on_startup = b;
         }
         if let Some(b) = obj.get("paused").and_then(|v| v.as_bool()) {
             cfg.paused = b;
@@ -1101,5 +1113,17 @@ mod tests {
         assert!(cfg.check_pause_expiry(1_000_000));
         assert!(!cfg.paused);
         assert_eq!(cfg.pause_until_epoch_ms, None);
+    }
+
+    #[test]
+    fn legacy_config_without_updater_key_defaults_check_updates_to_true() {
+        let legacy_json = r#"{"schema_version":1,"language":"ja","theme":"dark-white","rules":[]}"#;
+        let parsed = AppConfig::from_json_str(legacy_json).expect("parse legacy config");
+        assert!(parsed.check_updates_on_startup);
+
+        let mut disabled = parsed;
+        disabled.check_updates_on_startup = false;
+        let roundtrip = AppConfig::from_json_str(&disabled.to_json_pretty()).expect("roundtrip");
+        assert!(!roundtrip.check_updates_on_startup);
     }
 }

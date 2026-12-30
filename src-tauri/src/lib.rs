@@ -6,6 +6,7 @@ pub mod audio;
 pub mod commands;
 pub mod platform;
 pub mod state;
+pub mod updater;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,6 +30,7 @@ use crate::platform::window::{
     set_window_no_activate, spawn_outside_click_hook, update_outside_click_watch,
 };
 use crate::state::{AppRuntime, WakeReason};
+use crate::updater::{check_for_updates as run_update_check, UpdaterState};
 
 const TRAY_ID: &str = "luna-focus-fader-tray";
 const ICON_ACTIVE_BYTES: &[u8] = include_bytes!("../icons/tray-active.png");
@@ -594,6 +596,8 @@ fn spawn_automation_loop(
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             let handle = app.handle().clone();
             let config_path = resolve_config_path(&handle);
@@ -610,7 +614,24 @@ pub fn run() {
             runtime.attach_waker(wake_tx.clone());
             app.manage(Arc::clone(&runtime));
 
+            let updater_state = Arc::new(UpdaterState::default());
+            app.manage(Arc::clone(&updater_state));
+
             let initial_settings = runtime.current_settings();
+            if initial_settings.check_updates_on_startup {
+                let app_for_update = handle.clone();
+                let updater_for_boot = Arc::clone(&updater_state);
+                std::thread::Builder::new()
+                    .name("luna-startup-update-check".to_string())
+                    .spawn(move || {
+                        // Brief settle delay so startup audio hook & tray initialize cleanly first.
+                        std::thread::sleep(Duration::from_secs(2));
+                        tauri::async_runtime::spawn(async move {
+                            let _ = run_update_check(app_for_update, updater_for_boot, false).await;
+                        });
+                    })
+                    .ok();
+            }
             setup_tray(&handle, initial_settings.paused, &initial_settings.language)?;
             apply_display_mode_to_window(
                 &handle,
@@ -694,6 +715,10 @@ pub fn run() {
             commands::hide_panel,
             commands::close_settings,
             commands::set_panel_focusable,
+            commands::get_update_status,
+            commands::check_for_updates,
+            commands::install_update,
+            commands::dismiss_update_toast,
         ])
         .build(tauri::generate_context!())
         .expect("error while building LUNA Focus Fader");

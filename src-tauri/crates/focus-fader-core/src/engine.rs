@@ -127,8 +127,14 @@ pub struct FocusFaderEngine {
     crash_recovery_queue: BTreeMap<String, PendingCrashRecovery>,
     /// Processes recently seen in intermediate foreground transitions (rapid Alt+Tab).
     last_observed_foregrounds: Vec<Foreground>,
+    /// Last foreground observed on the previous reconciliation tick.
+    last_foreground: Option<Foreground>,
     /// Epoch-ms timestamp when each linked app entered background (for per-app activation delay).
     background_since: BTreeMap<String, u64>,
+    /// Apps where the user manually adjusted volume/mute while backgrounded.
+    /// Cleared on the next foreground transition so manual control always wins
+    /// until focus changes again.
+    manual_override_exes: BTreeSet<String>,
 }
 
 impl FocusFaderEngine {
@@ -185,10 +191,18 @@ impl FocusFaderEngine {
     }
 
     /// Notifies the engine that the user manually changed volume or mute via
-    /// LUNA Focus Fader's own mixer UI. Drops ownership immediately so the new
-    /// manual value becomes the authoritative baseline.
-    pub fn on_manual_ui_adjustment(&mut self, key: &SessionKey) -> bool {
-        self.ownership.release_on_manual_ui_action(key)
+    /// LUNA Focus Fader's own mixer UI. Drops ownership immediately and suppresses
+    /// automatic re-application for this app until the next foreground transition
+    /// so manual control always takes precedence.
+    pub fn on_manual_ui_adjustment(&mut self, key: &SessionKey, exe_name: &str) -> bool {
+        let released = self.ownership.release_on_manual_ui_action(key);
+        let exe = normalize_exe_name(exe_name);
+        if !exe.is_empty() {
+            self.background_since.remove(&exe);
+            self.crash_recovery_queue.remove(&exe);
+            self.manual_override_exes.insert(exe);
+        }
+        released
     }
 
     /// Confirms that a `PlannedAction` succeeded in the OS audio layer with the
@@ -285,54 +299,133 @@ impl FocusFaderEngine {
             plan.auto_resumed = true;
         }
 
-        // 2. Record intermediate foregrounds (rapid Alt+Tab).
+        // 2. Record intermediate foregrounds (rapid Alt+Tab) and detect focus changes.
         self.observe_intermediate_foregrounds(intermediates);
+        let fg_changed = !intermediates.is_empty()
+            || match (&self.last_foreground, foreground) {
+                (Some(prev), Some(curr)) => prev != curr,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+        if fg_changed {
+            self.manual_override_exes.clear();
+            if let Some(curr) = foreground {
+                self.last_foreground = Some(curr.clone());
+            }
+        }
 
         // 3. Prune owned sessions whose processes/COM sessions have exited.
+        // Preserve restore targets in `crash_recovery_queue` (and keep `managed_active`
+        // in config) so if an app exits or recreates its audio session while background-
+        // muted/ducked and Windows persists that 0%/MUTE state onto the next launch,
+        // we restore it cleanly instead of abandoning it at 0%/MUTE.
         let live_keys: BTreeSet<&SessionKey> = sessions.iter().map(|s| &s.key).collect();
         let removed = self.ownership.retain_live_keys(|k| live_keys.contains(k));
         for dead in removed {
             if !self.ownership.has_owned_for_exe(&dead.exe_name) {
-                plan.clear_recovery_markers.push(dead.exe_name);
+                self.crash_recovery_queue
+                    .entry(dead.exe_name.clone())
+                    .or_insert(PendingCrashRecovery {
+                        exe_name: dead.exe_name,
+                        restore_volume: Some(dead.original.volume),
+                        restore_muted: Some(dead.original.muted),
+                    });
             }
         }
 
-        // 4. Process startup crash-recovery queue (best-effort) before normal automation.
+        // 4. Process pending recovery queue (from prior crash, app exit while muted/ducked,
+        //    or mid-run audio session recreation) before normal automation.
         if !self.crash_recovery_queue.is_empty() {
-            let mut resolved_exes = Vec::new();
-            for (exe, recovery) in &self.crash_recovery_queue {
+            let mut resolved_exes: Vec<(String, bool)> = Vec::new();
+            let pending_entries: Vec<(String, PendingCrashRecovery)> = self
+                .crash_recovery_queue
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+
+            for (exe, recovery) in pending_entries {
                 let matching: Vec<&SessionSnapshot> = sessions
                     .iter()
-                    .filter(|s| same_exe_name(&s.exe_name, exe) && s.key.has_reliable_identity())
+                    .filter(|s| same_exe_name(&s.exe_name, &exe) && s.key.has_reliable_identity())
                     .collect();
 
                 if matching.is_empty() {
-                    // Process is no longer running after crash; clear stale marker.
-                    resolved_exes.push(exe.clone());
+                    // App has not re-appeared yet; keep the recovery entry until its
+                    // audio session appears again (e.g. next game launch).
                     continue;
                 }
 
-                for sess in matching {
+                let rule = config.effective_rule(&exe);
+                let is_foreground = foreground
+                    .map(|fg| matching.iter().any(|s| fg.matches(s.key.pid, &exe)))
+                    .unwrap_or(false);
+                let should_stay_background_managed = !config.paused
+                    && rule.linked
+                    && rule.mode != BackgroundMode::Off
+                    && !is_foreground
+                    && !self.manual_override_exes.contains(&exe);
+
+                let mut adopted_any = false;
+                for sess in &matching {
                     let target_vol = recovery.restore_volume.unwrap_or(sess.state.volume);
                     let target_muted = recovery.restore_muted.unwrap_or(false);
                     let needs_vol = (sess.state.volume - target_vol).abs() > VOLUME_TOLERANCE
                         && sess.state.volume < target_vol;
                     let needs_unmute = sess.state.muted && !target_muted;
 
-                    if needs_vol || needs_unmute {
-                        plan.actions.push(PlannedAction::CrashRecover {
-                            key: sess.key.clone(),
-                            exe_name: sess.exe_name.clone(),
-                            target: AudioState::new(target_vol, target_muted),
-                        });
+                    if !needs_vol && !needs_unmute {
+                        continue;
                     }
+
+                    if should_stay_background_managed {
+                        // App re-appeared while still in the background (e.g. launched from
+                        // Steam while Steam is still foreground) with Windows carrying over
+                        // our prior MUTE/DUCK state. Re-adopt ownership with the preserved
+                        // pre-link baseline so it restores immediately once focused.
+                        let effect = match rule.mode {
+                            BackgroundMode::Mute => AppliedEffect::Mute,
+                            BackgroundMode::Duck => AppliedEffect::Duck {
+                                target_volume: rule.duck_volume_scalar(),
+                            },
+                            BackgroundMode::Off => continue,
+                        };
+                        let still_matches_effect = match effect {
+                            AppliedEffect::Mute => sess.state.muted,
+                            AppliedEffect::Duck { target_volume } => {
+                                !sess.state.muted
+                                    && (sess.state.volume - target_volume).abs() <= VOLUME_TOLERANCE
+                            }
+                        };
+                        if still_matches_effect
+                            && self.ownership.record_confirmed(
+                                sess.key.clone(),
+                                exe.clone(),
+                                AudioState::new(target_vol, target_muted),
+                                effect,
+                                sess.state,
+                            )
+                        {
+                            adopted_any = true;
+                            continue;
+                        }
+                    }
+
+                    plan.actions.push(PlannedAction::CrashRecover {
+                        key: sess.key.clone(),
+                        exe_name: sess.exe_name.clone(),
+                        target: AudioState::new(target_vol, target_muted),
+                    });
                 }
-                resolved_exes.push(exe.clone());
+
+                // Clear config marker unless ownership took over managing the session.
+                resolved_exes.push((exe, !adopted_any));
             }
 
-            for exe in resolved_exes {
+            for (exe, clear_marker) in resolved_exes {
                 self.crash_recovery_queue.remove(&exe);
-                plan.clear_recovery_markers.push(exe);
+                if clear_marker {
+                    plan.clear_recovery_markers.push(exe);
+                }
             }
         }
 
@@ -358,6 +451,7 @@ impl FocusFaderEngine {
                 match self.ownership.observe_live(&sess.key, sess.state) {
                     ObservationOutcome::UserOverrode => {
                         plan.user_override_detected = true;
+                        self.manual_override_exes.insert(exe.clone());
                         if !self.ownership.has_owned_for_exe(&exe) {
                             plan.clear_recovery_markers.push(exe.clone());
                         }
@@ -392,6 +486,12 @@ impl FocusFaderEngine {
                 if self.ownership.contains(&sess.key) {
                     self.plan_restore_for_session(sess, config, &mut plan);
                 }
+                continue;
+            }
+
+            // User manually adjusted this channel while it was backgrounded: honor
+            // manual control until the next foreground transition.
+            if self.manual_override_exes.contains(&exe) {
                 continue;
             }
 
@@ -1051,5 +1151,128 @@ mod tests {
         let _ = engine.reconcile(&mut config, 8_000, Some(&fg_other), &[], &sessions);
         let p6 = engine.reconcile(&mut config, 8_180, Some(&fg_other), &[], &sessions);
         assert_eq!(p6.actions.len(), 1);
+    }
+
+    #[test]
+    fn game_exit_while_muted_restores_on_relaunch_and_foreground() {
+        let mut config = AppConfig::default();
+        let mut rule = AppRule::default_for("game_a.exe");
+        rule.linked = true;
+        rule.mode = BackgroundMode::Mute;
+        rule.delay_enabled = false;
+        rule.delay_seconds = 0;
+        config.upsert_rule(rule);
+
+        let mut engine = FocusFaderEngine::from_config(&config);
+        let fg_launcher = Foreground::new(5000, "launcher.exe");
+        let fg_game = Foreground::new(6001, "game_a.exe");
+
+        // 1. Target app is running at 100%, then goes background (e.g. during exit) and gets auto-muted.
+        let mut sessions = vec![make_session("s-game-1", 6000, "game_a.exe", 1.0, false)];
+        let _ = reconcile_and_apply_after_delay(&mut engine, &mut config, 1_000, Some(&fg_launcher), &mut sessions);
+        assert!(sessions[0].state.muted);
+        assert!(config.find_rule("game_a.exe").unwrap().managed_active);
+
+        // 2. Target app exits while still muted -> recovery info MUST be preserved (not cleared!).
+        let empty: Vec<SessionSnapshot> = Vec::new();
+        let p_exit = engine.reconcile(&mut config, 2_000, Some(&fg_launcher), &[], &empty);
+        assert!(p_exit.clear_recovery_markers.is_empty());
+        assert_eq!(engine.pending_crash_recoveries(), 1);
+        assert!(config.find_rule("game_a.exe").unwrap().managed_active);
+
+        // 3. Target app relaunches; Windows carries over 0% + muted while launcher is still foreground.
+        let mut relaunched = vec![make_session("s-game-2", 6001, "game_a.exe", 0.0, true)];
+        let p_bg_launch = engine.reconcile(&mut config, 3_000, Some(&fg_launcher), &[], &relaunched);
+        // Should silently re-adopt ownership without unmuting while launcher is still foreground.
+        assert!(p_bg_launch.actions.is_empty());
+        assert!(engine.ownership().contains(&relaunched[0].key));
+
+        // 4. Target app window becomes foreground -> MUST immediately restore to 100% unmuted!
+        let p_fg = engine.reconcile(&mut config, 3_500, Some(&fg_game), &[], &relaunched);
+        assert_eq!(p_fg.actions.len(), 1);
+        assert!(matches!(p_fg.actions[0], PlannedAction::Restore { .. }));
+        apply_plan_to_sessions(&mut engine, &mut config, &p_fg, &mut relaunched);
+        assert!(!relaunched[0].state.muted);
+        assert!((relaunched[0].state.volume - 1.0).abs() < 1e-4);
+        assert!(!config.find_rule("game_a.exe").unwrap().managed_active);
+    }
+
+    #[test]
+    fn startup_recovery_waits_for_app_launch_and_restores_when_foreground() {
+        let mut config = AppConfig::default();
+        let mut rule = AppRule::default_for("game_a.exe");
+        rule.linked = true;
+        rule.mode = BackgroundMode::Mute;
+        rule.managed_active = true;
+        rule.last_restore_volume = Some(0.90);
+        rule.last_restore_muted = Some(false);
+        config.upsert_rule(rule);
+
+        let mut engine = FocusFaderEngine::from_config(&config);
+        let fg_other = Foreground::new(2000, "explorer.exe");
+
+        // Tick while target app is not running yet -> recovery entry must NOT be discarded!
+        let p_idle = engine.reconcile(&mut config, 1_000, Some(&fg_other), &[], &[]);
+        assert!(p_idle.clear_recovery_markers.is_empty());
+        assert_eq!(engine.pending_crash_recoveries(), 1);
+
+        // Later, target app launches directly into foreground with Windows carrying over 0%/MUTE.
+        let mut sessions = vec![make_session("s-game-new", 7001, "game_a.exe", 0.0, true)];
+        let fg_game = Foreground::new(7001, "game_a.exe");
+        let p_launch = engine.reconcile(&mut config, 5_000, Some(&fg_game), &[], &sessions);
+        assert_eq!(p_launch.actions.len(), 1);
+        assert!(matches!(p_launch.actions[0], PlannedAction::CrashRecover { .. }));
+        apply_plan_to_sessions(&mut engine, &mut config, &p_launch, &mut sessions);
+        assert!(!sessions[0].state.muted);
+        assert!((sessions[0].state.volume - 0.90).abs() < 1e-4);
+        assert_eq!(engine.pending_crash_recoveries(), 0);
+        assert!(!config.find_rule("game_a.exe").unwrap().managed_active);
+    }
+
+    #[test]
+    fn manual_slider_override_takes_priority_until_next_focus_change() {
+        let mut config = AppConfig::default();
+        let mut rule = AppRule::default_for("game_a.exe");
+        rule.linked = true;
+        rule.mode = BackgroundMode::Mute;
+        config.upsert_rule(rule);
+
+        let mut engine = FocusFaderEngine::from_config(&config);
+        let mut sessions = vec![make_session("s-game", 8001, "game_a.exe", 1.0, false)];
+        let fg_chrome = Foreground::new(2000, "chrome.exe");
+        let fg_discord = Foreground::new(3000, "discord.exe");
+
+        // Target app goes background and gets auto-muted.
+        let _ = reconcile_and_apply_after_delay(&mut engine, &mut config, 1_000, Some(&fg_chrome), &mut sessions);
+        assert!(sessions[0].state.muted);
+        assert!(engine.ownership().contains(&sessions[0].key));
+
+        // User drags fader to 65% while Chrome is still foreground:
+        // ownership is dropped, mute is cleared, and volume is set to 65%.
+        engine.on_manual_ui_adjustment(&sessions[0].key, "game_a.exe");
+        sessions[0].state.muted = false;
+        sessions[0].state.volume = 0.65;
+
+        // Subsequent ticks while foreground stays on Chrome must NOT re-mute target app!
+        let p_stay1 = engine.reconcile(&mut config, 2_000, Some(&fg_chrome), &[], &sessions);
+        let p_stay2 = engine.reconcile(&mut config, 2_500, Some(&fg_chrome), &[], &sessions);
+        assert!(p_stay1.actions.is_empty());
+        assert!(p_stay2.actions.is_empty());
+        assert!(!sessions[0].state.muted);
+        assert!((sessions[0].state.volume - 0.65).abs() < 1e-4);
+
+        // Next focus change (Chrome -> Discord): normal background automation resumes
+        // using the user's new 65% baseline!
+        let p_next = reconcile_and_apply_after_delay(&mut engine, &mut config, 3_000, Some(&fg_discord), &mut sessions);
+        assert_eq!(p_next.actions.len(), 1);
+        assert!(matches!(p_next.actions[0], PlannedAction::ApplyMute { .. }));
+        assert!(sessions[0].state.muted);
+
+        // Focus returns to target app -> restores to user's 65% baseline.
+        let fg_game = Foreground::new(8001, "game_a.exe");
+        let p_restore = engine.reconcile(&mut config, 4_000, Some(&fg_game), &[], &sessions);
+        apply_plan_to_sessions(&mut engine, &mut config, &p_restore, &mut sessions);
+        assert!(!sessions[0].state.muted);
+        assert!((sessions[0].state.volume - 0.65).abs() < 1e-4);
     }
 }

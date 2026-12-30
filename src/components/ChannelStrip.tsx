@@ -121,10 +121,11 @@ export const ChannelStrip: React.FC<ChannelStripProps> = React.memo(function Cha
     (e: React.WheelEvent<HTMLDivElement>) => {
       e.preventDefault();
       const delta = e.deltaY < 0 ? 2 : -2;
-      const next = clampVolumePercent(effectivePercent + delta);
+      const base = session.muted ? 0 : effectivePercent;
+      const next = clampVolumePercent(base + delta);
       onVolumeChange(session.id, next);
     },
-    [effectivePercent, onVolumeChange, session.id],
+    [effectivePercent, onVolumeChange, session.id, session.muted],
   );
 
   const handleFaderKeyDown = useCallback(
@@ -146,9 +147,10 @@ export const ChannelStrip: React.FC<ChannelStripProps> = React.memo(function Cha
         return;
       }
       e.preventDefault();
-      onVolumeChange(session.id, clampVolumePercent(effectivePercent + step));
+      const base = session.muted ? 0 : effectivePercent;
+      onVolumeChange(session.id, clampVolumePercent(base + step));
     },
-    [effectivePercent, onVolumeChange, session.id],
+    [effectivePercent, onVolumeChange, session.id, session.muted],
   );
 
   const handleSelectMode = useCallback(
@@ -196,11 +198,8 @@ export const ChannelStrip: React.FC<ChannelStripProps> = React.memo(function Cha
     const cleaned = volumeDraft.replace(/[^0-9]/g, "");
     if (cleaned.length === 0) return;
     const parsed = clampVolumePercent(Number(cleaned));
-    if (session.muted && parsed > 0) {
-      onMuteToggle(session.id, false);
-    }
     onVolumeChange(session.id, parsed);
-  }, [onMuteToggle, onVolumeChange, session.id, session.muted, volumeDraft]);
+  }, [onVolumeChange, session.id, volumeDraft]);
 
   const handleVolumeBlur = useCallback(() => {
     // Ignore transient blur while Win32 WS_EX_NOACTIVATE is transitioning to focusable.

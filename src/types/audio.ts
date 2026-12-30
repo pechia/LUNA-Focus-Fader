@@ -68,6 +68,7 @@ export interface SettingsDto {
   fadeDurationMs: number;
   launchAtStartup: boolean;
   startupPromptDismissed: boolean;
+  checkUpdatesOnStartup: boolean;
   paused: boolean;
   pauseUntilEpochMs: number | null;
   hotkeys: HotkeyConfigDto;
@@ -91,6 +92,19 @@ export interface SettingsPatchDto {
   fadeDurationMs?: number;
   launchAtStartup?: boolean;
   startupPromptDismissed?: boolean;
+  checkUpdatesOnStartup?: boolean;
   hotkeyOpenPanel?: string;
   hotkeyTogglePause?: string;
+}
+
+export interface UpdateStatusDto {
+  checking: boolean;
+  availableVersion: string | null;
+  releaseNotes: string | null;
+  downloading: boolean;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  error: string | null;
+  toastDismissedVersion: string | null;
+  manualCheckUpToDate: boolean;
 }

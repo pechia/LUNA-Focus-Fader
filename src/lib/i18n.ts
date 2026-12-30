@@ -71,6 +71,24 @@ export interface UiStrings {
   volumeFadeDesc: string;
   launchAtStartupLabel: string;
   launchAtStartupDesc: string;
+  checkUpdatesOnStartupLabel: string;
+  checkUpdatesOnStartupDesc: string;
+  manualUpdateLabel: string;
+  manualUpdateDesc: string;
+  checkNowBtn: string;
+  checkingBtn: string;
+  updateUpToDate: string;
+  updateAvailableBadge: (version: string) => string;
+  updateNowBtn: string;
+  updatePillLabel: (version: string) => string;
+  updateToastText: (version: string) => string;
+  updateToastAction: string;
+  updateModalTitle: string;
+  updateModalBody: (currentVersion: string, nextVersion: string) => string;
+  updateModalConfirm: string;
+  updateModalCancel: string;
+  updateDownloadingLabel: string;
+  updateDownloadFailed: string;
 
   // StartupNotice
   startupNoticeText: string;
@@ -143,6 +161,25 @@ const JA_STRINGS: UiStrings = {
   volumeFadeDesc: "音量が変わる時、短く滑らかに音がフェードする",
   launchAtStartupLabel: "Windows 起動時に起動",
   launchAtStartupDesc: "Windows へのログイン時に常駐を開始する",
+  checkUpdatesOnStartupLabel: "起動時にアップデートを確認する",
+  checkUpdatesOnStartupDesc: "アプリ起動時に新しいバージョンを1回だけ確認する",
+  manualUpdateLabel: "アップデート確認",
+  manualUpdateDesc: "公開リリースから最新バージョンを手動で確認する",
+  checkNowBtn: "今すぐ確認",
+  checkingBtn: "確認中...",
+  updateUpToDate: "最新バージョンです",
+  updateAvailableBadge: (version) => `v${version} が利用可能です`,
+  updateNowBtn: "更新する",
+  updatePillLabel: (version) => `アップデートがあります (v${version})`,
+  updateToastText: (version) => `新しいバージョン v${version} が利用可能です`,
+  updateToastAction: "更新を確認",
+  updateModalTitle: "アップデートの確認",
+  updateModalBody: (currentVersion, nextVersion) =>
+    `v${currentVersion} から v${nextVersion} へアップデートします。ダウンロード完了後、アプリを再起動して適用します。`,
+  updateModalConfirm: "ダウンロードして再起動",
+  updateModalCancel: "キャンセル",
+  updateDownloadingLabel: "アップデートをダウンロード中...",
+  updateDownloadFailed: "アップデートに失敗しました",
 
   startupNoticeText: "Windows ログイン時の自動起動は現在オフです（設定からいつでも変更できます）",
   startupNoticeEnable: "自動起動をオン",
@@ -214,6 +251,25 @@ const EN_STRINGS: UiStrings = {
   volumeFadeDesc: "Smoothly fade volume on transitions",
   launchAtStartupLabel: "Launch at startup",
   launchAtStartupDesc: "Start in system tray when Windows signs in",
+  checkUpdatesOnStartupLabel: "Check for updates on startup",
+  checkUpdatesOnStartupDesc: "Check once for a new version when the app launches",
+  manualUpdateLabel: "Check for updates",
+  manualUpdateDesc: "Manually check GitHub Releases for a newer version",
+  checkNowBtn: "Check now",
+  checkingBtn: "Checking...",
+  updateUpToDate: "You are up to date",
+  updateAvailableBadge: (version) => `v${version} available`,
+  updateNowBtn: "Update",
+  updatePillLabel: (version) => `Update available (v${version})`,
+  updateToastText: (version) => `New version v${version} is available`,
+  updateToastAction: "Review update",
+  updateModalTitle: "Confirm Update",
+  updateModalBody: (currentVersion, nextVersion) =>
+    `Update from v${currentVersion} to v${nextVersion}. The app will restart automatically once the download completes.`,
+  updateModalConfirm: "Download & Restart",
+  updateModalCancel: "Cancel",
+  updateDownloadingLabel: "Downloading update...",
+  updateDownloadFailed: "Update failed",
 
   startupNoticeText: "Launch at Windows sign-in is currently off (changeable anytime in Settings)",
   startupNoticeEnable: "Enable startup",

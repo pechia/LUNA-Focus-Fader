@@ -3,6 +3,7 @@ import type {
   BackgroundMode,
   MixerSnapshotDto,
   SettingsPatchDto,
+  UpdateStatusDto,
 } from "./types/audio";
 import { getBridge } from "./lib/bridge";
 import { getStrings, normalizeLanguage } from "./lib/i18n";
@@ -11,7 +12,20 @@ import { Header } from "./components/Header";
 import { ChannelStrip } from "./components/ChannelStrip";
 import { MasterOutputBar } from "./components/MasterOutputBar";
 import { SettingsView } from "./components/SettingsView";
+import { UpdateModal } from "./components/UpdateModal";
 import { isTauriEnvironment } from "./lib/bridge";
+
+const EMPTY_UPDATE_STATUS: UpdateStatusDto = {
+  checking: false,
+  availableVersion: null,
+  releaseNotes: null,
+  downloading: false,
+  downloadedBytes: 0,
+  totalBytes: null,
+  error: null,
+  toastDismissedVersion: null,
+  manualCheckUpToDate: false,
+};
 
 function isSettingsUrlParam(): boolean {
   if (typeof window === "undefined") return false;
@@ -25,6 +39,8 @@ export const App: React.FC = () => {
   const [snapshot, setSnapshot] = useState<MixerSnapshotDto | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [inlineSettingsOpen, setInlineSettingsOpen] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatusDto>(EMPTY_UPDATE_STATUS);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
 
   // Detect dedicated Tauri settings window by window label (avoids query-string WebviewUrl issues on Windows)
   useEffect(() => {
@@ -77,8 +93,16 @@ export const App: React.FC = () => {
     let active = true;
     let unsubSnap: (() => void) | null = null;
     let unsubSettings: (() => void) | null = null;
+    let unsubUpdate: (() => void) | null = null;
 
     loadInitialSnapshot();
+
+    bridge
+      .getUpdateStatus()
+      .then((status) => {
+        if (active) setUpdateStatus(status);
+      })
+      .catch(() => {});
 
     bridge
       .subscribeSnapshot((next) => {
@@ -103,10 +127,21 @@ export const App: React.FC = () => {
       })
       .catch(() => {});
 
+    bridge
+      .subscribeUpdateStatus((status) => {
+        if (!active) return;
+        setUpdateStatus(status);
+      })
+      .then((unsub) => {
+        unsubUpdate = unsub;
+      })
+      .catch(() => {});
+
     return () => {
       active = false;
       if (unsubSnap) unsubSnap();
       if (unsubSettings) unsubSettings();
+      if (unsubUpdate) unsubUpdate();
     };
   }, [bridge, loadInitialSnapshot]);
 
@@ -189,13 +224,21 @@ export const App: React.FC = () => {
 
   const handleVolumeChange = useCallback(
     (sessionId: string, volumePercent: number) => {
-      // Optimistic in-place update — keeps DOM & VU meter continuous
+      // Optimistic in-place update — keeps DOM & VU meter continuous.
+      // Raising volume above 0% immediately releases auto-mute/mute visually as well.
       setSnapshot((prev) =>
         prev
           ? {
               ...prev,
               sessions: prev.sessions.map((s) =>
-                s.id === sessionId ? { ...s, volumePercent } : s,
+                s.id === sessionId
+                  ? {
+                      ...s,
+                      volumePercent,
+                      muted: volumePercent > 0 ? false : s.muted,
+                      automationActive: false,
+                    }
+                  : s,
               ),
             }
           : prev,
@@ -212,7 +255,7 @@ export const App: React.FC = () => {
           ? {
               ...prev,
               sessions: prev.sessions.map((s) =>
-                s.id === sessionId ? { ...s, muted } : s,
+                s.id === sessionId ? { ...s, muted, automationActive: false } : s,
               ),
             }
           : prev,
@@ -370,6 +413,28 @@ export const App: React.FC = () => {
     }
   }, [bridge]);
 
+  const handleCheckForUpdates = useCallback(() => {
+    void bridge.checkForUpdates().then((status) => {
+      setUpdateStatus(status);
+    });
+  }, [bridge]);
+
+  const handleOpenUpdateModal = useCallback(() => {
+    setUpdateModalOpen(true);
+  }, []);
+
+  const handleDismissUpdatePill = useCallback(() => {
+    if (updateStatus.availableVersion) {
+      void bridge.dismissUpdateToast(updateStatus.availableVersion);
+    }
+  }, [bridge, updateStatus.availableVersion]);
+
+  const handleConfirmInstallUpdate = useCallback(() => {
+    void bridge.installUpdate().catch(() => {
+      // Error details are propagated via updater:status event; app keeps running.
+    });
+  }, [bridge]);
+
   const language = normalizeLanguage(snapshot?.settings.language);
   const t = getStrings(language);
 
@@ -407,17 +472,37 @@ export const App: React.FC = () => {
   // Dedicated Settings Window (or inline view in browser preview mode)
   if (isSettingsRoute || inlineSettingsOpen) {
     return (
-      <SettingsView
-        settings={snapshot.settings}
-        onUpdate={handleUpdateSettings}
-        onClose={
-          isSettingsRoute
-            ? () => void bridge.closeSettings()
-            : () => setInlineSettingsOpen(false)
-        }
-      />
+      <>
+        <SettingsView
+          settings={snapshot.settings}
+          updateStatus={updateStatus}
+          onUpdate={handleUpdateSettings}
+          onCheckForUpdates={handleCheckForUpdates}
+          onOpenUpdateModal={handleOpenUpdateModal}
+          onClose={
+            isSettingsRoute
+              ? () => void bridge.closeSettings()
+              : () => setInlineSettingsOpen(false)
+          }
+        />
+        {updateModalOpen && (
+          <UpdateModal
+            language={language}
+            currentVersion={snapshot.settings.appVersion}
+            status={updateStatus}
+            onConfirmInstall={handleConfirmInstallUpdate}
+            onClose={() => setUpdateModalOpen(false)}
+          />
+        )}
+      </>
     );
   }
+
+  const visibleUpdatePillVersion =
+    updateStatus.availableVersion &&
+    updateStatus.toastDismissedVersion !== updateStatus.availableVersion
+      ? updateStatus.availableVersion
+      : null;
 
   return (
     <div className="luna-shell">
@@ -427,9 +512,12 @@ export const App: React.FC = () => {
         pauseUntilEpochMs={snapshot.settings.pauseUntilEpochMs}
         nowEpochMs={snapshot.nowEpochMs}
         alwaysOnTop={snapshot.settings.alwaysOnTop}
+        availableUpdateVersion={visibleUpdatePillVersion}
         onSetPaused={handleSetPaused}
         onToggleAlwaysOnTop={handleToggleAlwaysOnTop}
         onOpenSettings={handleOpenSettings}
+        onOpenUpdateModal={handleOpenUpdateModal}
+        onDismissUpdatePill={handleDismissUpdatePill}
       />
 
       <main className="mixer-stage" aria-label={t.mixerAriaLabel}>
@@ -466,6 +554,16 @@ export const App: React.FC = () => {
         onMasterMuteToggle={handleMasterMuteToggle}
         onSelectOutputDevice={handleSelectOutputDevice}
       />
+
+      {updateModalOpen && (
+        <UpdateModal
+          language={language}
+          currentVersion={snapshot.settings.appVersion}
+          status={updateStatus}
+          onConfirmInstall={handleConfirmInstallUpdate}
+          onClose={() => setUpdateModalOpen(false)}
+        />
+      )}
     </div>
   );
 };

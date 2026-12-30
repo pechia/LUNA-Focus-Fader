@@ -4,6 +4,10 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::state::{AppRuntime, MixerSnapshotDto, SettingsDto, SettingsPatchDto};
+use crate::updater::{
+    check_for_updates as run_update_check, download_and_install_update, UpdateStatusDto,
+    UpdaterState, UPDATER_EVENT_NAME,
+};
 use crate::{
     hide_drawer_if_applicable, open_or_focus_settings_window, refresh_global_hotkeys,
     refresh_tray_language, refresh_tray_status, set_main_panel_focusable, sync_outside_click_watch,
@@ -177,4 +181,42 @@ pub fn close_settings(app: AppHandle) {
 #[tauri::command]
 pub fn set_panel_focusable(app: AppHandle, focusable: bool) {
     set_main_panel_focusable(&app, focusable);
+}
+
+#[tauri::command]
+pub fn get_update_status(updater: State<'_, Arc<UpdaterState>>) -> UpdateStatusDto {
+    updater.snapshot()
+}
+
+#[tauri::command]
+pub async fn check_for_updates(
+    app: AppHandle,
+    updater: State<'_, Arc<UpdaterState>>,
+) -> Result<UpdateStatusDto, String> {
+    Ok(run_update_check(app, Arc::clone(updater.inner()), true).await)
+}
+
+#[tauri::command]
+pub async fn install_update(
+    app: AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    updater: State<'_, Arc<UpdaterState>>,
+) -> Result<(), String> {
+    download_and_install_update(
+        app,
+        Arc::clone(runtime.inner()),
+        Arc::clone(updater.inner()),
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn dismiss_update_toast(
+    app: AppHandle,
+    updater: State<'_, Arc<UpdaterState>>,
+    version: String,
+) -> UpdateStatusDto {
+    let dto = updater.dismiss_toast(&version);
+    let _ = app.emit(UPDATER_EVENT_NAME, &dto);
+    dto
 }

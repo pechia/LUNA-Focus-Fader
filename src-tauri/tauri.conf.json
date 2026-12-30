@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "LUNA Focus Fader",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "identifier": "jp.pechia.luna.focus-fader",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -17,6 +17,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": ["nsis"],
     "resources": {
       "../LICENSE": "LICENSE",
@@ -35,6 +36,17 @@
         "displayLanguageSelector": false,
         "installerIcon": "icons/icon.ico",
         "installerHooks": "nsis/hooks.nsh"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/pechia/LUNA-Focus-Fader/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDkyMTlCRTBERjFGQjlFM0UKUldRK252dnhEYjRaa2p6SWUrOFFQejBUbmZKanFsaW5yZjF2WlBkTGdKYkhoSThiWFdMUTc0M1UK",
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

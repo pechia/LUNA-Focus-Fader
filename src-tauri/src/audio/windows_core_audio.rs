@@ -561,13 +561,19 @@ impl WorkerState {
             .find_volume_handle(key)
             .ok_or_else(|| "audio session not found".to_string())?;
 
-        // If restoring from mute (target_muted == Some(false)), unmute first at low level or
-        // directly before fading up so restoration feels immediate with zero wait delay.
+        // If restoring from mute (target_muted == Some(false)), unmute first.
+        // When the session kept its original volume scalar while muted and a smooth
+        // fade-in is requested, start the fade from 0.0 right before unmuting so
+        // the 500ms fade-in feel is preserved with zero pop.
+        let mut start = read_volume_iface(&handle)?;
         if target_muted == Some(false) {
+            if start.muted && fade_enabled && duration_ms > 0 && target_volume > VOLUME_TOLERANCE {
+                let _ = handle.SetMasterVolume(0.0, &LUNA_AUDIO_EVENT_CTX);
+                start.volume = 0.0;
+            }
             let _ = handle.SetMute(false, &LUNA_AUDIO_EVENT_CTX);
+            start.muted = false;
         }
-
-        let start = read_volume_iface(&handle)?;
         let step_interval_ms = 14u32;
         let steps = build_fade_steps(
             start.volume,
