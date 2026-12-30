@@ -1,7 +1,3 @@
-
-
-
-
 # LUNA Focus Fader
 
 
@@ -41,8 +37,12 @@ https://github.com/user-attachments/assets/a349cc58-59d2-4c5c-af6c-3d0920dca16f
   - 起動直後およびパネルを閉じている間は表示用の部品（WebView2）が自動で終了し、常駐メモリは **約 9 MB 以下**（起動直後は約 5〜6 MB）
   - パネルを閉じている間も Rust 本体の音量連動エンジンはそのまま稼働し、パネルの再表示は **約 0.4 秒**で完了
 - **手動操作を邪魔しない設計**
-  - 手動でミュートや音量変更を行ったアプリには自動で干渉せず、ユーザーの操作を優先
-  - 異常終了時も次回起動時に自動で音量の復旧を試行
+  - 自動 DUCK／MUTE 中でもスライダーや数値入力で手動操作した場合は即座に優先し、ユーザーの操作に干渉しない
+  - 異常終了時やミュート中のアプリ終了時も、次回起動時に自動で音量の復旧を試行
+- **自動アップデート**
+  - アプリ起動時に新しいバージョンを 1 回だけ確認（設定画面から ON / OFF の切替や手動確認も可能）
+  - 更新があるときはヘッダーに通知ピルを表示（ピル右端の `×` でそのバージョンの通知だけ非表示にできます）
+  - ピルをクリックして確認画面からダウンロードを実行すると、完了後に自動で再起動して適用
 - **使い勝手とカスタマイズ**
   - ヘッダーの `[ ACTIVE | PAUSED ]` で自動連動を一時停止／再開（トレイメニューから 30 分／1 時間の時限一時停止にも対応）
   - ピン留めボタンで最前面固定の ON / OFF 切替（ピン OFF 時はパネル外クリックで自動的に格納）
@@ -59,10 +59,10 @@ https://github.com/user-attachments/assets/a349cc58-59d2-4c5c-af6c-3d0920dca16f
 
 [GitHub Releases](https://github.com/pechia/LUNA-Focus-Fader/releases) から最新版をダウンロードしてください。
 
-- **インストーラー版（おすすめ）**：`LUNA-Focus-Fader-v1.0.0-windows-x64-setup.exe`
+- **インストーラー版（おすすめ）**：`LUNA-Focus-Fader-v1.1.0-windows-x64-setup.exe`
   - 管理者権限不要（ユーザー単位でインストール）
   - スタートメニューの `LUNA` フォルダにアプリとアンインストーラーのショートカットを作成
-- **ポータブル版**：`LUNA-Focus-Fader-v1.0.0-windows-x64-portable.zip`
+- **ポータブル版**：`LUNA-Focus-Fader-v1.1.0-windows-x64-portable.zip`
   - 解凍して `focus-fader\LUNA Focus Fader.exe` を実行するだけで利用可能
 
 > **初回起動時の Windows SmartScreen について**  
@@ -73,7 +73,7 @@ https://github.com/user-attachments/assets/a349cc58-59d2-4c5c-af6c-3d0920dca16f
 1. アプリを起動するとシステムトレイに常駐します。トレイアイコンをクリックするとパネルが開きます。
 2. 自動で音量を調整したいアプリの `LINK` ボタンをオンにします。
 3. 下部のモードボタン（`DUCK` / `MUTE`）をクリックし、裏に回ったときの動作・`DUCK TO` の目標音量・必要に応じて `Delay`（ON / OFF・秒数）を設定します。
-4. パネル右上のピンボタンで最前面固定の ON / OFF、歯車ボタンから設定画面（言語・テーマ・ホットキー・Windows 起動時の自動起動）を開けます。
+4. パネル右上のピンボタンで最前面固定の ON / OFF、歯車ボタンから設定画面（言語・テーマ・ホットキー・Windows 起動時の自動起動・アップデート確認）を開けます。
 5. 自動調整を一時的に止めたいときは、ヘッダーの `PAUSED` またはトレイ右クリックメニューから一時停止できます。
 
 ### アンインストール
@@ -124,8 +124,12 @@ Ideal for gaming, streaming, or multitasking when you want background apps to sm
   - While the panel is closed (and right after startup), the UI WebView2 component automatically shuts down, keeping resident memory **under ~9 MB** (~5–6 MB at startup)
   - The Rust audio automation engine continues running in the background, and reopening the panel takes only **~0.4 seconds**
 - **Non-Intrusive Ownership & Recovery**
-  - Respects manual mute and volume adjustments without fighting the user
-  - Persists lightweight recovery markers so volume is restored on next launch after an unexpected shutdown
+  - Respects manual mute and volume adjustments immediately without fighting the user, even while auto-ducked or auto-muted
+  - Persists lightweight recovery markers so volume is restored on next launch after an unexpected exit or closing while muted
+- **Automatic Updates**
+  - Checks once on startup for a newer release (can be toggled ON/OFF or triggered manually from Settings)
+  - When an update is available, a compact pill appears in the header (click `×` on the pill to dismiss the notice for that version)
+  - Click the pill to review details, download the update, and automatically restart to apply it
 - **Usability & Customization**
   - Quick `[ ACTIVE | PAUSED ]` toggle in the header plus timed pause options (30 min / 1 hour) in the tray menu
   - Pin button to keep the panel always on top (when unpinned, clicking outside hides the drawer)
@@ -142,10 +146,10 @@ Ideal for gaming, streaming, or multitasking when you want background apps to sm
 
 Download the latest release from [GitHub Releases](https://github.com/pechia/LUNA-Focus-Fader/releases):
 
-- **Installer (Recommended):** `LUNA-Focus-Fader-v1.0.0-windows-x64-setup.exe`
+- **Installer (Recommended):** `LUNA-Focus-Fader-v1.1.0-windows-x64-setup.exe`
   - Per-user installation (no administrator privileges required)
   - Creates app and uninstaller shortcuts inside the Start Menu `LUNA` folder
-- **Portable:** `LUNA-Focus-Fader-v1.0.0-windows-x64-portable.zip`
+- **Portable:** `LUNA-Focus-Fader-v1.1.0-windows-x64-portable.zip`
   - Extract and run `focus-fader\LUNA Focus Fader.exe`
 
 > **Note on Windows SmartScreen**  
@@ -156,7 +160,7 @@ Download the latest release from [GitHub Releases](https://github.com/pechia/LUN
 1. Launch LUNA Focus Fader to start it in the system tray, then click the tray icon to open the panel.
 2. Enable `LINK` on any app you want to automate.
 3. Click the mode pill (`DUCK` / `MUTE`) below a channel to set the background behavior, `DUCK TO` percentage, and optional `Delay` (ON/OFF and seconds).
-4. Use the pin button in the header to keep the panel on top, or the gear button to open Settings (Language, Theme, Hotkeys, Launch at startup).
+4. Use the pin button in the header to keep the panel on top, or the gear button to open Settings (Language, Theme, Hotkeys, Launch at startup, Update checks).
 5. Use `PAUSED` in the header or the tray right-click menu whenever you want to pause automation temporarily.
 
 ### Uninstall
