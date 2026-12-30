@@ -76,6 +76,20 @@ https://github.com/user-attachments/assets/a349cc58-59d2-4c5c-af6c-3d0920dca16f
 4. パネル右上のピンボタンで最前面固定の ON / OFF、歯車ボタンから設定画面（言語・テーマ・ホットキー・Windows 起動時の自動起動・アップデート確認）を開けます。
 5. 自動調整を一時的に止めたいときは、ヘッダーの `PAUSED` またはトレイ右クリックメニューから一時停止できます。
 
+### アップデート方法
+
+#### v1.1.0 以降をお使いの場合
+
+起動時に、新しいバージョンがないか自動で確認します。更新があると、パネル上部に「アップデートがあります」とピルでお知らせします。ピルを押して内容を確認し、「ダウンロードして再起動」を選ぶと、ダウンロード後に自動で再起動して更新が適用されます。設定画面から手動で確認することもできます。
+
+ピル右端の × を押すと、そのバージョンのお知らせだけを消せます（更新自体は設定画面からいつでも実行できます）。
+
+#### v1.0.0 からアップデートする場合
+
+v1.0.0 にはアップデート機能が入っていないため、初回だけ手動で更新してください。Releases ページから最新の setup.exe をダウンロードしてそのままインストールすれば、上書き更新されます（設定は引き継がれます）。ポータブル版をお使いの場合は、新しい zip の中身に差し替えてください。
+
+v1.1.0 以降は、上記の自動お知らせで更新できるようになります。
+
 ### アンインストール
 
 - **インストーラー版**：スタートメニューの `LUNA` フォルダにある **Uninstall LUNA Focus Fader**（アンインストーラー）を実行してください。
@@ -162,6 +176,20 @@ Download the latest release from [GitHub Releases](https://github.com/pechia/LUN
 3. Click the mode pill (`DUCK` / `MUTE`) below a channel to set the background behavior, `DUCK TO` percentage, and optional `Delay` (ON/OFF and seconds).
 4. Use the pin button in the header to keep the panel on top, or the gear button to open Settings (Language, Theme, Hotkeys, Launch at startup, Update checks).
 5. Use `PAUSED` in the header or the tray right-click menu whenever you want to pause automation temporarily.
+
+### How to update
+
+#### If you are on v1.1.0 or later
+
+The app checks for a new version once at startup. When an update is available, a pill appears at the top of the panel. Click it to review the update, then choose "Download and restart" — the app downloads the update and restarts automatically to apply it. You can also check manually from the Settings screen.
+
+The × at the right end of the pill dismisses the notice for that version only. You can still update at any time from the Settings screen.
+
+#### If you are updating from v1.0.0
+
+v1.0.0 does not include the updater, so the first update is manual. Download the latest setup.exe from the Releases page and install it over your existing installation — your settings are kept. If you use the portable build, replace the files with the contents of the new zip.
+
+From v1.1.0 onward, updates arrive through the in-app notice described above.
 
 ### Uninstall
 
