@@ -15,7 +15,9 @@ use focus_fader_core::config::{
 use focus_fader_core::engine::{FocusFaderEngine, Foreground, PlannedAction, SessionSnapshot};
 use focus_fader_core::grouping::{aggregate_sessions_by_app, app_session_id, RawSessionEntry};
 use focus_fader_core::names::normalize_exe_name;
-use focus_fader_core::ownership::{AudioState, SessionKey};
+use focus_fader_core::ownership::{
+    AppliedEffect, AudioState, OwnedSession, SessionKey, VOLUME_TOLERANCE,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{AudioBackend, AudioSnapshot};
@@ -30,7 +32,6 @@ pub enum WakeReason {
     AudioTopologyOrSession,
     ConfigUpdated,
     PanelVisibilityChanged,
-    Shutdown,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -136,7 +137,6 @@ pub struct RuntimeInner {
     pub last_foreground: Option<Foreground>,
     pub session_key_index: HashMap<String, Vec<SessionKey>>,
     pub last_snapshot: AudioSnapshot,
-    pub shutdown_done: bool,
 }
 
 impl RuntimeInner {
@@ -152,6 +152,23 @@ pub struct AppRuntime {
     pub fg_queue: Arc<ForegroundEventQueue>,
     pub panel_visible: AtomicBool,
     pub wake_tx: Mutex<Option<mpsc::Sender<WakeReason>>>,
+    /// Set once the exit restore starts: automation must not duck/mute anything after that.
+    shutting_down: AtomicBool,
+    /// Held for a whole reconciliation tick, so the exit restore waits for a running fade.
+    tick_gate: Mutex<()>,
+}
+
+/// What happened to one planned action.
+enum ActionOutcome {
+    Done(AudioState),
+    /// The OS call failed; carries the state read back afterwards, if it could be read.
+    Failed(Option<AudioState>),
+    /// Not started, because the app is shutting down.
+    Skipped,
+}
+
+fn same_state(a: AudioState, b: AudioState) -> bool {
+    a.muted == b.muted && (a.volume - b.volume).abs() <= VOLUME_TOLERANCE
 }
 
 impl AppRuntime {
@@ -193,13 +210,14 @@ impl AppRuntime {
                 last_foreground: initial_fg,
                 session_key_index: HashMap::new(),
                 last_snapshot: AudioSnapshot::default(),
-                shutdown_done: false,
             }),
             audio,
             icons: IconCache::default(),
             fg_queue,
             panel_visible: AtomicBool::new(false),
             wake_tx: Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
+            tick_gate: Mutex::new(()),
         }
     }
 
@@ -238,6 +256,18 @@ impl AppRuntime {
     {
         let now_ms = now_epoch_ms();
         let own_pid = std::process::id();
+        let _gate = self.tick_gate.lock().unwrap_or_else(|e| e.into_inner());
+
+        let audio_snap = self.audio.snapshot();
+        if !audio_snap.ok || self.shutting_down.load(Ordering::Acquire) {
+            // No trustworthy session list: changing anything now would treat every app as gone.
+            let Ok(inner) = self.inner.lock() else {
+                return (self.build_empty_dto(now_ms), false, false);
+            };
+            let dto = self.build_dto_locked(&inner, &inner.last_snapshot, now_ms);
+            return (dto, false, false);
+        }
+
         let (intermediates, queued_latest) = self.fg_queue.drain_coalesced();
         let intermediates: Vec<Foreground> = intermediates
             .into_iter()
@@ -250,7 +280,6 @@ impl AppRuntime {
                     .filter(|fg| fg.pid != own_pid)
             });
 
-        let audio_snap = self.audio.snapshot();
         let core_sessions: Vec<SessionSnapshot> = audio_snap
             .sessions
             .iter()
@@ -289,6 +318,25 @@ impl AppRuntime {
                 &intermediates,
                 &core_sessions,
             );
+
+            // Write the recovery markers before touching any volume: if the app dies during the
+            // fade, the next start still knows what to give back.
+            let mut premarked = false;
+            for action in &plan.actions {
+                if let PlannedAction::ApplyDuck { exe_name, original, .. }
+                | PlannedAction::ApplyMute { exe_name, original, .. } = action
+                {
+                    premarked |= config.set_recovery_marker(
+                        exe_name,
+                        true,
+                        Some(original.volume),
+                        Some(original.muted),
+                    );
+                }
+            }
+            if premarked {
+                inner.save_config(WriteMode::RecoveryMarkersOnly);
+            }
 
             let pre_fade_dto = if !plan.actions.is_empty() && self.is_panel_visible() {
                 let mut preview_snap = audio_snap.clone();
@@ -335,8 +383,13 @@ impl AppRuntime {
         }
 
         // Execute planned audio actions outside the mutex lock so smooth fades never block IPC.
-        let mut results: Vec<(PlannedAction, AudioState)> = Vec::with_capacity(plan.actions.len());
+        let mut results: Vec<(PlannedAction, ActionOutcome)> =
+            Vec::with_capacity(plan.actions.len());
         for action in &plan.actions {
+            if self.shutting_down.load(Ordering::Acquire) {
+                results.push((action.clone(), ActionOutcome::Skipped));
+                continue;
+            }
             let outcome = match action {
                 PlannedAction::ApplyDuck {
                     key,
@@ -395,16 +448,51 @@ impl AppRuntime {
                     .audio
                     .fade_session_volume(key, target.volume, Some(target.muted), false, 0),
             };
-            if let Ok(post_state) = outcome {
-                results.push((action.clone(), post_state));
-            }
+            let outcome = match outcome {
+                Ok(post_state) => ActionOutcome::Done(post_state),
+                Err(_) => {
+                    let key = match action {
+                        PlannedAction::ApplyDuck { key, .. }
+                        | PlannedAction::UpdateDuck { key, .. }
+                        | PlannedAction::ApplyMute { key, .. }
+                        | PlannedAction::Restore { key, .. }
+                        | PlannedAction::CrashRecover { key, .. } => key,
+                    };
+                    ActionOutcome::Failed(self.audio.read_session_state(key).ok())
+                }
+            };
+            results.push((action.clone(), outcome));
         }
 
+        // Sessions still playing on an output we no longer watch (default output switched while
+        // ducked/muted): give their volume back there, unless the user changed it since.
+        // Sessions gone from a watched device have simply ended.
+        let released: Vec<&OwnedSession> = plan
+            .detached
+            .iter()
+            .filter(|o| !audio_snap.watched_device_ids.contains(&o.key.device_id))
+            .filter(|o| match self.audio.read_session_state(&o.key) {
+                Ok(live) => match o.restore_target(live) {
+                    Some(t) => self
+                        .audio
+                        .fade_session_volume(&o.key, t.volume, Some(t.muted), false, 0)
+                        .is_ok(),
+                    None => true,
+                },
+                Err(_) => false,
+            })
+            .collect();
+
         // Refresh audio snapshot if we modified any sessions so UI gets post-write state immediately.
-        let final_snap = if !results.is_empty() {
-            self.audio.snapshot()
-        } else {
+        let final_snap = if results.is_empty() {
             audio_snap
+        } else {
+            let refreshed = self.audio.snapshot();
+            if refreshed.ok {
+                refreshed
+            } else {
+                audio_snap
+            }
         };
 
         let mut pause_changed = false;
@@ -419,12 +507,60 @@ impl AppRuntime {
                     ref mut engine,
                     ..
                 } = *inner;
-                for (action, post_state) in &results {
-                    if engine.confirm_action(config, action, *post_state) {
-                        markers_dirty = true;
+                for (action, outcome) in &results {
+                    if let ActionOutcome::Done(post_state) = outcome {
+                        if engine.confirm_action(config, action, *post_state) {
+                            markers_dirty = true;
+                        }
+                    }
+                }
+                // Anything that failed part-way is retried on a later pass.
+                for (action, outcome) in &results {
+                    let (key, exe_name, baseline) = match action {
+                        PlannedAction::ApplyDuck { key, exe_name, original, .. }
+                        | PlannedAction::ApplyMute { key, exe_name, original } => {
+                            (key, exe_name, *original)
+                        }
+                        PlannedAction::CrashRecover { key, exe_name, target } => {
+                            (key, exe_name, *target)
+                        }
+                        _ => continue,
+                    };
+                    if engine.ownership().contains(key) {
+                        continue;
+                    }
+                    if let ActionOutcome::Failed(live) = outcome {
+                        if !live.is_some_and(|l| same_state(l, baseline)) {
+                            engine.queue_recovery(key, exe_name, baseline);
+                            markers_dirty |= config.set_recovery_marker(
+                                exe_name,
+                                true,
+                                Some(baseline.volume),
+                                Some(baseline.muted),
+                            );
+                        }
+                    }
+                    if !engine.ownership().has_owned_for_exe(exe_name)
+                        && !engine.has_pending_recovery_for_exe(exe_name)
+                    {
+                        markers_dirty |= config.set_recovery_marker(exe_name, false, None, None);
+                    }
+                }
+                for owned in &released {
+                    engine.forget_recovery(&owned.key, &owned.exe_name);
+                    if !engine.ownership().has_owned_for_exe(&owned.exe_name)
+                        && !engine.has_pending_recovery_for_exe(&owned.exe_name)
+                    {
+                        markers_dirty |=
+                            config.set_recovery_marker(&owned.exe_name, false, None, None);
                     }
                 }
                 for exe in &plan.clear_recovery_markers {
+                    if engine.ownership().has_owned_for_exe(exe)
+                        || engine.has_pending_recovery_for_exe(exe)
+                    {
+                        continue;
+                    }
                     if config.set_recovery_marker(exe, false, None, None) {
                         markers_dirty = true;
                     }
@@ -461,6 +597,9 @@ impl AppRuntime {
         let Ok(mut inner) = self.inner.lock() else {
             return self.build_empty_dto(now_ms);
         };
+        if !snap.ok {
+            return self.build_dto_locked(&inner, &inner.last_snapshot, now_ms);
+        }
         inner.session_key_index.clear();
         for s in &snap.sessions {
             inner
@@ -545,6 +684,8 @@ impl AppRuntime {
     }
 
     pub fn set_manual_mute(&self, session_id: &str, muted: bool) -> Result<(), String> {
+        // Muting a channel we have ducked: the duck ends here, so give its volume back as well.
+        let mut ducked: Vec<(SessionKey, String, f32)> = Vec::new();
         let keys = {
             let mut inner = self.inner.lock().map_err(|_| "lock error".to_string())?;
             let keys = inner
@@ -563,6 +704,11 @@ impl AppRuntime {
                     .find(|s| &s.key == key)
                     .map(|s| s.exe_name.clone())
                     .unwrap_or_else(|| fallback_exe.clone());
+                if let Some(owned) = inner.engine.ownership().get(key) {
+                    if muted && matches!(owned.effect, AppliedEffect::Duck { .. }) {
+                        ducked.push((key.clone(), exe.clone(), owned.original.volume));
+                    }
+                }
                 inner.engine.on_manual_ui_adjustment(key, &exe);
                 if !exe.is_empty() && !inner.engine.ownership().has_owned_for_exe(&exe) {
                     if inner.config.set_recovery_marker(&exe, false, None, None) {
@@ -582,6 +728,17 @@ impl AppRuntime {
                 Ok(_) => any_ok = true,
                 Err(e) => last_err = Some(e),
             }
+        }
+        // Ownership is gone by now, so a volume that could not be given back is queued for retry.
+        ducked.retain(|(key, _, volume)| self.audio.set_session_volume(key, *volume).is_err());
+        if !ducked.is_empty() {
+            let mut inner = self.inner.lock().map_err(|_| "lock error".to_string())?;
+            for (key, exe, volume) in &ducked {
+                let original = AudioState::new(*volume, muted);
+                inner.engine.queue_recovery(key, exe, original);
+                inner.config.set_recovery_marker(exe, true, Some(*volume), Some(muted));
+            }
+            inner.save_config(WriteMode::RecoveryMarkersOnly);
         }
         if any_ok {
             self.wake(WakeReason::AudioTopologyOrSession);
@@ -813,34 +970,61 @@ impl AppRuntime {
     }
 
     /// Cleanly restores every session owned by this tool once on application exit.
+    /// Recovery markers on disk are cleared only after the volume really came back.
     pub fn shutdown_restore_all(&self) {
-        let actions = {
-            let Ok(mut inner) = self.inner.lock() else {
+        if self.shutting_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Let a running tick finish its current fade; it starts nothing new from here on.
+        let _gate = self.tick_gate.lock().unwrap_or_else(|e| e.into_inner());
+
+        let owned: Vec<OwnedSession> = {
+            let Ok(inner) = self.inner.lock() else {
                 return;
             };
-            if inner.shutdown_done {
-                return;
-            }
-            inner.shutdown_done = true;
-            let RuntimeInner {
-                ref mut config,
-                ref mut engine,
-                ref mut store,
-                ..
-            } = *inner;
-            let actions = engine.plan_shutdown_restore(config);
-            save_config_safely(store, config, WriteMode::Full);
-            actions
+            inner.engine.ownership().values().cloned().collect()
         };
+        let failed: Vec<OwnedSession> = owned
+            .into_iter()
+            .filter(|o| {
+                let Ok(live) = self.audio.read_session_state(&o.key) else {
+                    return true;
+                };
+                // `None`: the user changed it since the last pass, so their value stays.
+                o.restore_target(live).is_some_and(|t| {
+                    self.audio
+                        .fade_session_volume(&o.key, t.volume, Some(t.muted), false, 0)
+                        .is_err()
+                })
+            })
+            .collect();
 
-        for action in actions {
-            if let PlannedAction::Restore { key, target, .. } = action {
-                let _ = self
-                    .audio
-                    .fade_session_volume(&key, target.volume, Some(target.muted), false, 0);
-            }
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        let RuntimeInner {
+            ref mut config,
+            ref mut engine,
+            ..
+        } = *inner;
+        engine.plan_shutdown_restore(config);
+        for o in &failed {
+            engine.queue_recovery(&o.key, &o.exe_name, o.original);
+            config.set_recovery_marker(
+                &o.exe_name,
+                true,
+                Some(o.original.volume),
+                Some(o.original.muted),
+            );
         }
-        self.wake(WakeReason::Shutdown);
+        inner.save_config(WriteMode::Full);
+    }
+
+    /// Resumes automation when the exit did not happen after all (the update installer
+    /// could not be started).
+    pub fn cancel_shutdown(&self) {
+        self.shutting_down.store(false, Ordering::Release);
+        self.wake(WakeReason::ConfigUpdated);
     }
 
     fn build_dto_locked(
@@ -1006,4 +1190,266 @@ fn is_os_ui_language_english() -> bool {
     std::env::var("LANG")
         .map(|v| v.to_ascii_lowercase().starts_with("en"))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::mock_audio::MockAudioBackend;
+    use std::sync::atomic::AtomicUsize;
+
+    const GAME: &str = "ffxiv_dx11.exe";
+
+    /// Shared handle on the in-memory backend, with switches for the failures that matter.
+    #[derive(Clone)]
+    struct FakeAudio(Arc<FakeInner>);
+
+    struct FakeInner {
+        mock: MockAudioBackend,
+        config_path: PathBuf,
+        unanswered: AtomicBool,
+        fail_fades: AtomicBool,
+        fail_volumes: AtomicBool,
+        /// When set, the game's device is no longer watched (default output switched).
+        unwatch: AtomicBool,
+        unmarked_fades: AtomicUsize,
+    }
+
+    impl FakeAudio {
+        fn game(&self) -> AudioState {
+            let snap = self.0.mock.snapshot();
+            snap.sessions.iter().find(|s| s.exe_name == GAME).unwrap().state
+        }
+        fn game_key(&self) -> SessionKey {
+            SessionKey::new("mock-sonar-gaming", "mock-inst-ff14", 4201)
+        }
+    }
+
+    impl AudioBackend for FakeAudio {
+        fn snapshot(&self) -> AudioSnapshot {
+            if self.0.unanswered.load(Ordering::SeqCst) {
+                return AudioSnapshot::default();
+            }
+            let mut snap = self.0.mock.snapshot();
+            if self.0.unwatch.load(Ordering::SeqCst) {
+                snap.sessions.retain(|s| s.exe_name != GAME);
+                snap.watched_device_ids.retain(|d| d != "mock-sonar-gaming");
+            }
+            snap
+        }
+        fn set_session_volume(&self, key: &SessionKey, v: f32) -> Result<AudioState, String> {
+            if self.0.fail_volumes.load(Ordering::SeqCst) {
+                return Err("audio worker timeout".to_string());
+            }
+            self.0.mock.set_session_volume(key, v)
+        }
+        fn set_session_mute(&self, key: &SessionKey, m: bool) -> Result<AudioState, String> {
+            self.0.mock.set_session_mute(key, m)
+        }
+        fn read_session_state(&self, key: &SessionKey) -> Result<AudioState, String> {
+            self.0.mock.read_session_state(key)
+        }
+        fn fade_session_volume(
+            &self,
+            key: &SessionKey,
+            v: f32,
+            m: Option<bool>,
+            f: bool,
+            d: u32,
+        ) -> Result<AudioState, String> {
+            if self.0.fail_fades.load(Ordering::SeqCst) {
+                return Err("audio worker fade timeout".to_string());
+            }
+            let on_disk = std::fs::read_to_string(&self.0.config_path).unwrap_or_default();
+            if !marked(&on_disk) {
+                self.0.unmarked_fades.fetch_add(1, Ordering::SeqCst);
+            }
+            self.0.mock.fade_session_volume(key, v, m, f, d)
+        }
+        fn set_master_volume(&self, v: f32) -> Result<(), String> {
+            self.0.mock.set_master_volume(v)
+        }
+        fn set_master_mute(&self, m: bool) -> Result<(), String> {
+            self.0.mock.set_master_mute(m)
+        }
+        fn set_default_output_device(&self, id: &str) -> Result<(), String> {
+            self.0.mock.set_default_output_device(id)
+        }
+    }
+
+    fn marked(json: &str) -> bool {
+        json.replace(' ', "").contains("\"managed_active\":true")
+            || json.replace(' ', "").contains("\"managedActive\":true")
+    }
+
+    struct Rig {
+        rt: AppRuntime,
+        audio: FakeAudio,
+        queue: Arc<ForegroundEventQueue>,
+        dir: PathBuf,
+    }
+
+    impl Rig {
+        fn new(name: &str, mode: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("luna-ff-state-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let config_path = dir.join("config.json");
+            let audio = FakeAudio(Arc::new(FakeInner {
+                mock: MockAudioBackend::new(),
+                config_path: config_path.clone(),
+                unanswered: AtomicBool::new(false),
+                fail_fades: AtomicBool::new(false),
+                fail_volumes: AtomicBool::new(false),
+                unwatch: AtomicBool::new(false),
+                unmarked_fades: AtomicUsize::new(0),
+            }));
+            let queue = Arc::new(ForegroundEventQueue::default());
+            let rt = AppRuntime::new(config_path, Box::new(audio.clone()), Arc::clone(&queue));
+            rt.set_app_mode(GAME, mode).unwrap();
+            rt.set_app_link(GAME, true).unwrap();
+            Self { rt, audio, queue, dir }
+        }
+        fn tick(&self, pid: u32, exe: &str) {
+            self.queue.push(Foreground::new(pid, exe));
+            self.rt.tick_reconcile(|_| {});
+        }
+        /// Puts the game in the background and waits out the activation delay.
+        fn background(&self) {
+            self.tick(1, "notepad.exe");
+            std::thread::sleep(Duration::from_millis(200));
+            self.tick(1, "notepad.exe");
+        }
+        fn focus(&self) {
+            self.tick(4201, GAME);
+        }
+        fn disk_marked(&self) -> bool {
+            marked(&std::fs::read_to_string(self.dir.join("config.json")).unwrap())
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn near(a: AudioState, volume: f32, muted: bool) -> bool {
+        same_state(a, AudioState::new(volume, muted))
+    }
+
+    #[test]
+    fn marker_is_on_disk_before_the_volume_changes_and_gone_after_restore() {
+        let rig = Rig::new("marker", "mute");
+        rig.background();
+        assert!(near(rig.audio.game(), 0.82, true));
+        assert_eq!(rig.audio.0.unmarked_fades.load(Ordering::SeqCst), 0);
+        assert!(rig.disk_marked());
+        rig.focus();
+        assert!(near(rig.audio.game(), 0.82, false));
+        assert!(!rig.disk_marked());
+    }
+
+    #[test]
+    fn unanswered_snapshot_changes_nothing() {
+        let rig = Rig::new("unanswered", "mute");
+        rig.background();
+        rig.audio.0.unanswered.store(true, Ordering::SeqCst);
+        rig.tick(1, "notepad.exe");
+        assert!(!rig.rt.inner.lock().unwrap().engine.ownership().is_empty());
+        rig.audio.0.unanswered.store(false, Ordering::SeqCst);
+        rig.focus();
+        assert!(near(rig.audio.game(), 0.82, false));
+    }
+
+    #[test]
+    fn switching_the_default_output_restores_the_old_device() {
+        let rig = Rig::new("switch", "mute");
+        rig.background();
+        assert!(rig.audio.game().muted);
+        rig.audio.0.unwatch.store(true, Ordering::SeqCst);
+        rig.tick(1, "notepad.exe");
+        assert!(near(rig.audio.game(), 0.82, false));
+        assert!(!rig.disk_marked());
+    }
+
+    #[test]
+    fn exit_restores_and_automation_stays_off_until_cancelled() {
+        let rig = Rig::new("exit", "mute");
+        rig.background();
+        rig.rt.shutdown_restore_all();
+        assert!(near(rig.audio.game(), 0.82, false));
+        assert!(!rig.disk_marked());
+        rig.background();
+        assert!(!rig.audio.game().muted);
+
+        rig.rt.cancel_shutdown();
+        rig.background();
+        assert!(rig.audio.game().muted);
+    }
+
+    #[test]
+    fn failed_exit_restore_keeps_the_marker_for_the_next_start() {
+        let rig = Rig::new("exit-fail", "mute");
+        rig.background();
+        rig.audio.0.fail_fades.store(true, Ordering::SeqCst);
+        rig.rt.shutdown_restore_all();
+        assert!(rig.disk_marked());
+    }
+
+    #[test]
+    fn exit_respects_a_change_the_user_just_made() {
+        let rig = Rig::new("exit-user", "duck");
+        rig.background();
+        let key = rig.audio.game_key();
+        rig.audio.0.mock.set_session_volume(&key, 0.55).unwrap();
+        rig.rt.shutdown_restore_all();
+        assert!(near(rig.audio.game(), 0.55, false));
+        assert!(!rig.disk_marked());
+    }
+
+    #[test]
+    fn muting_a_ducked_app_in_the_mixer_gives_its_volume_back() {
+        let rig = Rig::new("ui-mute", "duck");
+        rig.background();
+        assert!(rig.audio.game().volume < 0.5);
+        rig.rt.set_manual_mute(&app_session_id(GAME), true).unwrap();
+        assert!(near(rig.audio.game(), 0.82, true));
+    }
+
+    #[test]
+    fn volume_not_given_back_on_manual_mute_is_retried() {
+        let rig = Rig::new("mute-retry", "duck");
+        rig.background();
+        let ducked = rig.audio.game();
+        assert!(ducked.volume < 0.8 && !ducked.muted);
+        let id = {
+            let inner = rig.rt.inner.lock().unwrap();
+            let key = rig.audio.game_key();
+            let found = inner.session_key_index.iter().find(|(_, keys)| keys.contains(&key));
+            found.unwrap().0.clone()
+        };
+        rig.audio.0.fail_volumes.store(true, Ordering::SeqCst);
+        rig.rt.set_manual_mute(&id, true).unwrap();
+        assert!(near(rig.audio.game(), ducked.volume, true));
+        assert!(rig.disk_marked());
+        rig.audio.0.fail_volumes.store(false, Ordering::SeqCst);
+        rig.tick(1, "notepad.exe");
+        assert!(near(rig.audio.game(), 0.82, true));
+        rig.tick(1, "notepad.exe");
+        assert!(!rig.disk_marked());
+    }
+
+    #[test]
+    fn failed_restore_is_retried() {
+        let rig = Rig::new("retry", "mute");
+        rig.background();
+        rig.audio.0.fail_fades.store(true, Ordering::SeqCst);
+        rig.focus();
+        assert!(rig.audio.game().muted && rig.disk_marked());
+        rig.audio.0.fail_fades.store(false, Ordering::SeqCst);
+        rig.focus();
+        assert!(near(rig.audio.game(), 0.82, false));
+    }
 }

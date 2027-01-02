@@ -34,11 +34,11 @@ pub fn display_name_from_exe(raw: &str) -> String {
 }
 
 fn strip_exe_suffix(name: &str) -> Option<&str> {
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
-        Some(&name[..name.len() - 4])
-    } else {
-        None
-    }
+    // `get` (not slicing): the last 4 bytes may fall inside a multibyte character.
+    let split = name.len().checked_sub(4)?;
+    name.get(split..)
+        .filter(|suffix| suffix.eq_ignore_ascii_case(".exe"))
+        .and_then(|_| name.get(..split))
 }
 
 /// Case-insensitive check on normalized executable names.
@@ -74,5 +74,10 @@ mod tests {
         assert!(same_exe_name("FFXIV_DX11.exe", r"D:\Game\ffxiv_dx11.EXE"));
         assert!(!same_exe_name("", ""));
         assert!(!same_exe_name("game_a.exe", "game_b.exe"));
+    }
+
+    #[test]
+    fn multibyte_name_without_exe_suffix_does_not_panic() {
+        assert_eq!(display_name_from_exe("C:\\ゲーム"), "ゲーム");
     }
 }

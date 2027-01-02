@@ -2,13 +2,13 @@
 //!
 //! Design guarantees:
 //! - Startup check runs at most once per launch when `check_updates_on_startup` is enabled.
-//! - Missing `latest.json`, HTTP 404, offline state, or fetch failure during check fails
-//!   silently without surfacing error dialogs or toasts.
+//! - Missing `latest.json`, HTTP 404, offline state, or fetch failure during the startup check
+//!   stays silent. A check requested by the user reports that it could not be completed.
 //! - Downloads and installation only happen after explicit user confirmation.
 //! - Before restarting to apply an update, all managed audio sessions are restored cleanly.
-//! - For local end-to-end verification, setting `LUNA_UPDATER_ENDPOINT_OVERRIDE` overrides
-//!   the check endpoint while still enforcing Ed25519/minisign signature verification against
-//!   the embedded public key.
+//! - Debug builds only: `LUNA_UPDATER_ENDPOINT_OVERRIDE` overrides the check endpoint for
+//!   local end-to-end verification (signature verification still applies). Release builds do
+//!   not contain this switch.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +20,7 @@ use tauri_plugin_updater::UpdaterExt;
 use crate::state::AppRuntime;
 
 pub const UPDATER_EVENT_NAME: &str = "updater:status";
+#[cfg(debug_assertions)]
 const ENDPOINT_OVERRIDE_ENV: &str = "LUNA_UPDATER_ENDPOINT_OVERRIDE";
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -34,6 +35,8 @@ pub struct UpdateStatusDto {
     pub error: Option<String>,
     pub toast_dismissed_version: Option<String>,
     pub manual_check_up_to_date: bool,
+    /// The last user-requested check could not reach or read the release information.
+    pub manual_check_failed: bool,
 }
 
 #[derive(Default)]
@@ -84,6 +87,7 @@ fn build_updater(
             rt.shutdown_restore_all();
         });
     }
+    #[cfg(debug_assertions)]
     if let Ok(raw) = std::env::var(ENDPOINT_OVERRIDE_ENV) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -101,8 +105,7 @@ fn build_updater(
 
 /// Checks for an available update once.
 ///
-/// Missing `latest.json`, HTTP 404, offline networks, or any fetch failure are treated
-/// silently (no error is exposed) so the app stays quiet when no release manifest exists.
+/// A failed check is silent at startup; a manual one sets `manual_check_failed`.
 pub async fn check_for_updates(
     app: AppHandle,
     state: Arc<UpdaterState>,
@@ -121,16 +124,17 @@ pub async fn check_for_updates(
         s.error = None;
         if manual {
             s.manual_check_up_to_date = false;
+            s.manual_check_failed = false;
         }
     });
 
     let check_result = match build_updater(&app, None) {
-        Ok(updater) => updater.check().await.ok().flatten(),
-        Err(_) => None,
+        Ok(updater) => updater.check().await.map_err(|e| e.to_string()),
+        Err(e) => Err(e),
     };
 
     match check_result {
-        Some(update) => {
+        Ok(Some(update)) => {
             let version = update.version.clone();
             let notes = update.body.clone();
             state.update_and_emit(&app, |s| {
@@ -139,16 +143,25 @@ pub async fn check_for_updates(
                 s.release_notes = notes;
                 s.error = None;
                 s.manual_check_up_to_date = false;
+                s.manual_check_failed = false;
             })
         }
-        None => {
-            // Silent no-op when up-to-date, offline, or latest.json does not exist yet.
+        Err(_) => {
+            // Keep a version found earlier: failing to ask again does not make it go away.
+            state.update_and_emit(&app, |s| {
+                s.checking = false;
+                s.manual_check_up_to_date = false;
+                s.manual_check_failed = manual;
+            })
+        }
+        Ok(None) => {
             state.update_and_emit(&app, |s| {
                 s.checking = false;
                 s.available_version = None;
                 s.release_notes = None;
                 s.error = None;
                 s.manual_check_up_to_date = manual;
+                s.manual_check_failed = false;
             })
         }
     }
@@ -229,6 +242,8 @@ pub async fn download_and_install_update(
             app.restart();
         }
         Err(e) => {
+            // The installer could not be started after the exit restore had already run.
+            runtime.cancel_shutdown();
             let msg = format!("ダウンロードまたは適用に失敗しました: {e}");
             state.update_and_emit(&app, |s| {
                 s.downloading = false;

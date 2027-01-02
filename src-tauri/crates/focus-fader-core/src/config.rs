@@ -868,23 +868,20 @@ impl ConfigStore {
 }
 
 fn replace_file_atomically(tmp: &Path, dst: &Path) -> Result<(), String> {
-    match fs::rename(tmp, dst) {
-        Ok(()) => Ok(()),
-        Err(first_err) => {
-            // On Windows, fs::rename may fail if destination exists.
-            // Fallback: remove destination and retry rename.
-            if dst.exists() {
-                fs::remove_file(dst).map_err(|e| {
-                    let _ = fs::remove_file(tmp);
-                    format!("replace remove failed ({first_err}): {e}")
-                })?;
-                fs::rename(tmp, dst).map_err(|e| {
-                    let _ = fs::remove_file(tmp);
-                    format!("replace rename failed: {e}")
-                })
-            } else {
+    // `fs::rename` replaces an existing file on Windows too. It can still fail for a moment
+    // while another program (antivirus, editor) has the file open, so retry briefly.
+    // The destination is never deleted first: a crash in between would lose all settings.
+    let mut attempt = 0;
+    loop {
+        match fs::rename(tmp, dst) {
+            Ok(()) => return Ok(()),
+            Err(_) if attempt < 4 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => {
                 let _ = fs::remove_file(tmp);
-                Err(format!("atomic rename failed: {first_err}"))
+                return Err(format!("atomic rename failed: {e}"));
             }
         }
     }

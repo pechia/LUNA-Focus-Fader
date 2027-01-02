@@ -100,10 +100,15 @@ pub fn parse(input: &str) -> Result<JsonValue, JsonError> {
     Ok(val)
 }
 
+/// The config is 3 levels deep; anything far beyond that is garbage and would
+/// otherwise overflow the stack of this recursive parser.
+const MAX_DEPTH: usize = 64;
+
 struct Parser<'a> {
     input: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -112,6 +117,7 @@ impl<'a> Parser<'a> {
             input,
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -142,8 +148,19 @@ impl<'a> Parser<'a> {
             Some(b't') => self.parse_literal(b"true", JsonValue::Bool(true)),
             Some(b'f') => self.parse_literal(b"false", JsonValue::Bool(false)),
             Some(b'"') => self.parse_string().map(JsonValue::String),
-            Some(b'[') => self.parse_array(),
-            Some(b'{') => self.parse_object(),
+            Some(open @ (b'[' | b'{')) => {
+                if self.depth >= MAX_DEPTH {
+                    return Err(self.err("nesting too deep"));
+                }
+                self.depth += 1;
+                let value = if open == b'[' {
+                    self.parse_array()
+                } else {
+                    self.parse_object()
+                };
+                self.depth -= 1;
+                value
+            }
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
             Some(_) => Err(self.err("unexpected character")),
             None => Err(self.err("unexpected end of input")),
@@ -228,7 +245,10 @@ impl<'a> Parser<'a> {
         if self.pos + 4 > self.bytes.len() {
             return Err(self.err("incomplete unicode escape"));
         }
-        let slice = &self.input[self.pos..self.pos + 4];
+        let slice = self
+            .input
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| self.err("invalid hex in unicode escape"))?;
         self.pos += 4;
         u16::from_str_radix(slice, 16).map_err(|_| self.err("invalid hex in unicode escape"))
     }
@@ -440,5 +460,18 @@ mod tests {
         assert!(parse("{unquoted: 1}").is_err());
         assert!(parse("[1, 2,]").is_err());
         assert!(parse("{\"a\": 1} trailing").is_err());
+    }
+
+    #[test]
+    fn deep_nesting_is_rejected_instead_of_overflowing_the_stack() {
+        let deep = "[".repeat(100_000);
+        assert!(parse(&deep).is_err());
+        let ok = format!("{}{}", "[".repeat(32), "]".repeat(32));
+        assert!(parse(&ok).is_ok());
+    }
+
+    #[test]
+    fn multibyte_text_inside_unicode_escape_is_an_error_not_a_panic() {
+        assert!(parse("\"\\u12あ\"").is_err());
     }
 }

@@ -1,6 +1,6 @@
 //! In-memory mock audio backend for non-Windows development and preview.
 
-#![cfg(not(windows))]
+#![cfg(any(not(windows), test))]
 
 use std::sync::Mutex;
 
@@ -77,6 +77,12 @@ impl MockAudioBackend {
                     is_playing: true,
                 },
             ],
+            watched_device_ids: vec![
+                "mock-sonar-gaming".to_string(),
+                "mock-sonar-chat".to_string(),
+                "mock-sonar-media".to_string(),
+            ],
+            ok: true,
         };
         Self {
             snapshot: Mutex::new(initial),

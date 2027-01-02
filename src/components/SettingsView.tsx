@@ -311,11 +311,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="setting-copy">
               <span className="setting-label">{t.manualUpdateLabel}</span>
               <span className="setting-desc">
-                {updateStatus.availableVersion
-                  ? t.updateAvailableBadge(updateStatus.availableVersion)
-                  : updateStatus.manualCheckUpToDate
-                    ? t.updateUpToDate
-                    : t.manualUpdateDesc}
+                {updateStatus.manualCheckFailed
+                  ? t.updateCheckFailed
+                  : updateStatus.availableVersion
+                    ? t.updateAvailableBadge(updateStatus.availableVersion)
+                    : updateStatus.manualCheckUpToDate
+                      ? t.updateUpToDate
+                      : t.manualUpdateDesc}
               </span>
             </div>
             <div className="update-settings-actions">

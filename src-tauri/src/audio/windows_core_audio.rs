@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use focus_fader_core::device_filter::{
     is_excluded_system_session, select_output_chain_endpoints, EndpointDescriptor,
@@ -51,6 +51,10 @@ use crate::platform::process::resolve_process;
 
 /// Event context GUID tagged onto our own `SetMasterVolume` / `SetMute` calls.
 const LUNA_AUDIO_EVENT_CTX: GUID = GUID::from_u128(0x6e4a_9b21_4c7d_48e3_9a12_7c5f_1b3e_8f01);
+
+/// How long a volume handle stays usable after its session left the watched devices.
+/// Longer than the slowest polling interval, so the next pass can still restore it.
+const RETIRED_HANDLE_TTL: Duration = Duration::from_secs(10);
 
 enum AudioCmd {
     Snapshot(mpsc::Sender<AudioSnapshot>),
@@ -264,6 +268,9 @@ struct WorkerState {
     on_change: Arc<dyn Fn() + Send + Sync>,
     /// Cached `ISimpleAudioVolume` handles keyed by `SessionKey` for fast fade & control.
     volume_handles: HashMap<SessionKey, ISimpleAudioVolume>,
+    /// Handles of sessions that dropped out of the last snapshot (e.g. the default output was
+    /// switched while the app kept playing on the old one), kept briefly for restoring them.
+    retired_handles: HashMap<SessionKey, (ISimpleAudioVolume, Instant)>,
 }
 
 impl WorkerState {
@@ -272,6 +279,15 @@ impl WorkerState {
             return;
         }
         self.rebuild_endpoints();
+    }
+
+    fn retire_handles(&mut self) {
+        let now = Instant::now();
+        for (key, handle) in self.volume_handles.drain() {
+            self.retired_handles.insert(key, (handle, now));
+        }
+        self.retired_handles
+            .retain(|_, (_, since)| now.duration_since(*since) < RETIRED_HANDLE_TTL);
     }
 
     unsafe fn rebuild_endpoints(&mut self) {
@@ -283,7 +299,7 @@ impl WorkerState {
         }
         self.default_endpoint_vol = None;
         self.all_output_devices.clear();
-        self.volume_handles.clear();
+        self.retire_handles();
 
         let default_console_id = self
             .enumerator
@@ -473,11 +489,17 @@ impl WorkerState {
             }
         }
 
+        self.retire_handles();
+        for key in fresh_handles.keys() {
+            self.retired_handles.remove(key);
+        }
         self.volume_handles = fresh_handles;
         AudioSnapshot {
             master,
             output_devices: self.all_output_devices.clone(),
             sessions,
+            watched_device_ids: self.endpoints.iter().map(|ep| ep.device_id.clone()).collect(),
+            ok: !self.endpoints.is_empty() || self.all_output_devices.is_empty(),
         }
     }
 
@@ -519,7 +541,10 @@ impl WorkerState {
         }
         // Re-scan once if cache missed (e.g. newly arrived session or handle rotation).
         let _ = self.collect_snapshot();
-        self.volume_handles.get(key).cloned()
+        self.volume_handles
+            .get(key)
+            .or_else(|| self.retired_handles.get(key).map(|(h, _)| h))
+            .cloned()
     }
 
     unsafe fn read_state(&mut self, key: &SessionKey) -> Result<AudioState, String> {
@@ -732,6 +757,7 @@ fn run_com_worker(rx: mpsc::Receiver<AudioCmd>, on_change: Arc<dyn Fn() + Send +
             topology_dirty,
             on_change,
             volume_handles: HashMap::new(),
+            retired_handles: HashMap::new(),
         };
 
         state.rebuild_endpoints();

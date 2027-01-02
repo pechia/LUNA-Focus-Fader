@@ -78,6 +78,7 @@ export interface UiStrings {
   checkNowBtn: string;
   checkingBtn: string;
   updateUpToDate: string;
+  updateCheckFailed: string;
   updateAvailableBadge: (version: string) => string;
   updateNowBtn: string;
   updatePillLabel: (version: string) => string;
@@ -168,6 +169,7 @@ const JA_STRINGS: UiStrings = {
   checkNowBtn: "今すぐ確認",
   checkingBtn: "確認中...",
   updateUpToDate: "最新バージョンです",
+  updateCheckFailed: "更新を確認できませんでした",
   updateAvailableBadge: (version) => `v${version} が利用可能です`,
   updateNowBtn: "更新する",
   updatePillLabel: (version) => `アップデートがあります (v${version})`,
@@ -258,6 +260,7 @@ const EN_STRINGS: UiStrings = {
   checkNowBtn: "Check now",
   checkingBtn: "Checking...",
   updateUpToDate: "You are up to date",
+  updateCheckFailed: "Could not check for updates",
   updateAvailableBadge: (version) => `v${version} available`,
   updateNowBtn: "Update",
   updatePillLabel: (version) => `Update available (v${version})`,

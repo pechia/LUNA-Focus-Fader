@@ -59,10 +59,10 @@ https://github.com/user-attachments/assets/a349cc58-59d2-4c5c-af6c-3d0920dca16f
 
 [GitHub Releases](https://github.com/pechia/LUNA-Focus-Fader/releases) から最新版をダウンロードしてください。
 
-- **インストーラー版（おすすめ）**：`LUNA-Focus-Fader-v1.1.0-windows-x64-setup.exe`
+- **インストーラー版（おすすめ）**：`LUNA-Focus-Fader-v1.1.1-windows-x64-setup.exe`
   - 管理者権限不要（ユーザー単位でインストール）
   - スタートメニューの `LUNA` フォルダにアプリとアンインストーラーのショートカットを作成
-- **ポータブル版**：`LUNA-Focus-Fader-v1.1.0-windows-x64-portable.zip`
+- **ポータブル版**：`LUNA-Focus-Fader-v1.1.1-windows-x64-portable.zip`
   - 解凍して `focus-fader\LUNA Focus Fader.exe` を実行するだけで利用可能
 
 > **初回起動時の Windows SmartScreen について**  
@@ -160,10 +160,10 @@ Ideal for gaming, streaming, or multitasking when you want background apps to sm
 
 Download the latest release from [GitHub Releases](https://github.com/pechia/LUNA-Focus-Fader/releases):
 
-- **Installer (Recommended):** `LUNA-Focus-Fader-v1.1.0-windows-x64-setup.exe`
+- **Installer (Recommended):** `LUNA-Focus-Fader-v1.1.1-windows-x64-setup.exe`
   - Per-user installation (no administrator privileges required)
   - Creates app and uninstaller shortcuts inside the Start Menu `LUNA` folder
-- **Portable:** `LUNA-Focus-Fader-v1.1.0-windows-x64-portable.zip`
+- **Portable:** `LUNA-Focus-Fader-v1.1.1-windows-x64-portable.zip`
   - Extract and run `focus-fader\LUNA Focus Fader.exe`
 
 > **Note on Windows SmartScreen**  

@@ -8,7 +8,7 @@ use focus_fader_core::ownership::{AudioState, SessionKey};
 
 #[cfg(windows)]
 pub mod windows_core_audio;
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 pub mod mock_audio;
 
 /// Active Windows render device entry for the output device switcher.
@@ -60,6 +60,11 @@ pub struct AudioSnapshot {
     pub master: MasterDeviceInfo,
     pub output_devices: Vec<OutputDeviceInfo>,
     pub sessions: Vec<LiveAudioSession>,
+    /// Devices whose sessions are listed in `sessions`.
+    pub watched_device_ids: Vec<String>,
+    /// False when the audio worker did not answer. An empty session list then means
+    /// "unknown", not "every app has gone".
+    pub ok: bool,
 }
 
 /// Thread-safe backend interface implemented by Windows Core Audio (real) and mock (non-Windows).

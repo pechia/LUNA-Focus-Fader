@@ -171,6 +171,7 @@ export function createBrowserDemoBridge(): FocusFaderBridge {
     error: null,
     toastDismissedVersion: null,
     manualCheckUpToDate: false,
+    manualCheckFailed: false,
   };
   const urlTheme =
     typeof window !== "undefined"
@@ -300,7 +301,7 @@ export function createBrowserDemoBridge(): FocusFaderBridge {
         openPanel: "",
         togglePause: "",
       },
-      appVersion: "1.1.0",
+      appVersion: "1.1.1",
     },
     nowEpochMs: Date.now(),
   };

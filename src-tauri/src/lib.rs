@@ -437,9 +437,12 @@ pub fn refresh_global_hotkeys(
     let open_str = open_panel.trim().to_string();
     let pause_str = toggle_pause.trim().to_string();
 
+    // Register both independently: one taken by another app must not disable the other.
+    let mut errors: Vec<String> = Vec::new();
+
     if !open_str.is_empty() {
         let handle = app.clone();
-        gs.on_shortcut(open_str.as_str(), move |_app, _shortcut, event| {
+        let res = gs.on_shortcut(open_str.as_str(), move |_app, _shortcut, event| {
             if event.state == ShortcutState::Pressed {
                 let h = handle.clone();
                 let runtime = handle.state::<Arc<AppRuntime>>().inner().clone();
@@ -447,13 +450,15 @@ pub fn refresh_global_hotkeys(
                     toggle_main_panel(&h, &runtime);
                 });
             }
-        })
-        .map_err(|e| format!("Invalid Open hotkey '{open_str}': {e}"))?;
+        });
+        if let Err(e) = res {
+            errors.push(format!("Invalid Open hotkey '{open_str}': {e}"));
+        }
     }
 
     if !pause_str.is_empty() && pause_str != open_str {
         let handle = app.clone();
-        gs.on_shortcut(pause_str.as_str(), move |_app, _shortcut, event| {
+        let res = gs.on_shortcut(pause_str.as_str(), move |_app, _shortcut, event| {
             if event.state == ShortcutState::Pressed {
                 let runtime = handle.state::<Arc<AppRuntime>>().inner().clone();
                 if let Ok(settings) = runtime.toggle_pause() {
@@ -461,11 +466,17 @@ pub fn refresh_global_hotkeys(
                     let _ = handle.emit("settings:updated", &settings);
                 }
             }
-        })
-        .map_err(|e| format!("Invalid Pause/Resume hotkey '{pause_str}': {e}"))?;
+        });
+        if let Err(e) = res {
+            errors.push(format!("Invalid Pause/Resume hotkey '{pause_str}': {e}"));
+        }
     }
 
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join(" / "))
+    }
 }
 
 fn setup_tray(
@@ -559,20 +570,11 @@ fn spawn_automation_loop(
             loop {
                 let wait = runtime.adaptive_poll_interval(has_deferred);
                 match rx.recv_timeout(wait) {
-                    Ok(WakeReason::Shutdown) => break,
                     Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
                 // Drain burst wakes so rapid events coalesce cleanly.
-                let mut should_exit = false;
-                while let Ok(ev) = rx.try_recv() {
-                    if matches!(ev, WakeReason::Shutdown) {
-                        should_exit = true;
-                    }
-                }
-                if should_exit {
-                    break;
-                }
+                while rx.try_recv().is_ok() {}
 
                 let app_for_pre = app.clone();
                 let (dto, pause_changed, deferred) = runtime.tick_reconcile(move |pre_dto| {
@@ -594,6 +596,10 @@ fn spawn_automation_loop(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Two copies would fight over the same volumes and the same config file.
+    if !platform::single_instance::acquire() {
+        return;
+    }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_process::init())

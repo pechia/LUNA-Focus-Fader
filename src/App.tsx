@@ -25,6 +25,7 @@ const EMPTY_UPDATE_STATUS: UpdateStatusDto = {
   error: null,
   toastDismissedVersion: null,
   manualCheckUpToDate: false,
+  manualCheckFailed: false,
 };
 
 function isSettingsUrlParam(): boolean {

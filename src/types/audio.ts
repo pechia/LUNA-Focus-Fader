@@ -107,4 +107,5 @@ export interface UpdateStatusDto {
   error: string | null;
   toastDismissedVersion: string | null;
   manualCheckUpToDate: boolean;
+  manualCheckFailed: boolean;
 }

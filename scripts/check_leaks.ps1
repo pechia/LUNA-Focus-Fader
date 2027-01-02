@@ -10,7 +10,8 @@ param()
 
 $ErrorActionPreference = "Stop"
 
-$RepoRoot = (git rev-parse --show-toplevel).Trim()
+# Not from git output: PowerShell garbles non-ASCII paths there.
+$RepoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $RepoRoot
 
 $Issues = New-Object System.Collections.Generic.List[string]

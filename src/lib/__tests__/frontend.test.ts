@@ -199,7 +199,7 @@ describe("bridge state invariants (separation of live mute & background mode)", 
     const bridge = createBrowserDemoBridge();
     const snap = await bridge.getSnapshot();
     expect(snap.settings.checkUpdatesOnStartup).toBe(true);
-    expect(snap.settings.appVersion).toBe("1.1.0");
+    expect(snap.settings.appVersion).toBe("1.1.1");
 
     const updated = await bridge.updateSettings({ checkUpdatesOnStartup: false });
     expect(updated.checkUpdatesOnStartup).toBe(false);

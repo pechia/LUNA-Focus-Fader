@@ -80,6 +80,37 @@ pub struct OwnedSession {
     pub confirmed: bool,
 }
 
+impl OwnedSession {
+    /// The state to give back, judged from the live state read just before restoring.
+    /// `None` means the user has changed the session since, so it must be left alone.
+    pub fn restore_target(&self, live: AudioState) -> Option<AudioState> {
+        let near = |a: f32, b: f32| (a - b).abs() <= VOLUME_TOLERANCE;
+        match self.effect {
+            AppliedEffect::Mute => {
+                if !live.muted {
+                    return None;
+                }
+                let volume = if near(live.volume, self.last_applied.volume) {
+                    self.original.volume
+                } else {
+                    live.volume
+                };
+                Some(AudioState::new(volume, self.original.muted))
+            }
+            AppliedEffect::Duck { target_volume } => {
+                if !near(live.volume, target_volume.clamp(0.0, 1.0)) {
+                    return None;
+                }
+                // Muted by the user while ducked: give the volume back but stay muted.
+                Some(AudioState::new(
+                    self.original.volume,
+                    live.muted || self.original.muted,
+                ))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObservationOutcome {
     /// Live state matches what this tool applied; ownership remains valid.
@@ -229,7 +260,7 @@ impl OwnedSessionMap {
         if !key.has_reliable_identity() {
             return ObservationOutcome::IdentityUncertain;
         }
-        let Some(entry) = self.entries.get(key) else {
+        let Some(entry) = self.entries.get_mut(key) else {
             return ObservationOutcome::Consistent;
         };
         if !entry.confirmed {
@@ -238,9 +269,15 @@ impl OwnedSessionMap {
 
         let overridden = match entry.effect {
             AppliedEffect::Mute => {
-                // User manually unmuted while we had muted it, OR changed volume explicitly.
+                // Only un-muting ends our ownership. A volume change on a session we muted
+                // becomes the new baseline; the mute is still ours to undo.
+                if live.muted
+                    && (live.volume - entry.last_applied.volume).abs() > VOLUME_TOLERANCE
+                {
+                    entry.original.volume = live.volume;
+                    entry.last_applied = live;
+                }
                 !live.muted
-                    || (live.volume - entry.last_applied.volume).abs() > VOLUME_TOLERANCE
             }
             AppliedEffect::Duck { target_volume } => {
                 // User manually muted it while we were only ducking.
@@ -260,6 +297,16 @@ impl OwnedSessionMap {
         } else {
             ObservationOutcome::Consistent
         }
+    }
+
+    /// If the user muted a session while it was only ducked, returns the state that gives
+    /// the volume back and keeps their mute.
+    pub fn user_muted_while_ducked(&self, key: &SessionKey, live: AudioState) -> Option<AudioState> {
+        let entry = self.entries.get(key)?;
+        if !live.muted || !matches!(entry.effect, AppliedEffect::Duck { .. }) {
+            return None;
+        }
+        entry.restore_target(live)
     }
 
     /// Evaluates whether an owned session can be safely restored right now.
@@ -429,5 +476,23 @@ mod tests {
             AudioState::new(0.8, false),
             AppliedEffect::Mute
         ));
+    }
+
+    #[test]
+    fn volume_only_change_during_tool_mute_keeps_ownership_with_new_baseline() {
+        let mut map = OwnedSessionMap::new();
+        let k = key("inst-mute", 300);
+        assert!(map.record_confirmed(
+            k.clone(),
+            "game.exe".to_string(),
+            AudioState::new(0.75, false),
+            AppliedEffect::Mute,
+            AudioState::new(0.75, true)
+        ));
+        // The mute is still ours, so it must still be undone on focus.
+        assert_eq!(
+            map.evaluate_restore(&k, AudioState::new(0.40, true)),
+            RestoreDecision::Restore(AudioState::new(0.40, false))
+        );
     }
 }
